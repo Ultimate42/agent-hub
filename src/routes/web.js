@@ -732,8 +732,14 @@ router.get('/r/:token', (req, res) => {
       onFiles: (files) => addPendingFiles(files)
     });
     messageInput.addEventListener('keydown', (e) => {
-      // the member list sits on this field too and handles Enter itself, but it was attached after this listener: ask it
-      if (e.defaultPrevented || (chat && chat.menuOpen())) return;
+      if (e.defaultPrevented) return;
+      if (chat && chat.menuOpen()) {
+        // The member list sits on this field too and was attached after this listener: ask it. With a mouse it handles Enter itself
+        // (it picks the member). On a touch screen it leaves Enter alone (a line break); here Enter sends, as everywhere on this
+        // page, so the list is closed and the message leaves.
+        if (!matchMedia('(pointer: coarse)').matches) return;
+        chat.closeMenu();
+      }
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         sendMessage();

@@ -105,6 +105,7 @@ export function createRoomChat({ room, storage = globalThis.localStorage, getMyN
     },
     /** True while the "@" list is open: Enter then belongs to the list, not to Send. */
     menuOpen: () => !!menu?.isOpen(),
+    closeMenu: () => menu?.close(),
     /** Keeps a text message on the device and sends it, once, as soon as the network allows. */
     send({ content, reply_to }) {
       return queue.add({ kind: 'message', thread: room, payload: { content, ...(reply_to ? { reply_to } : {}) } });

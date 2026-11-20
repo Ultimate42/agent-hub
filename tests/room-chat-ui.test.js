@@ -142,6 +142,17 @@ describe('Room page: "@" completion, coloured mentions, send queue (real browser
     await page.unroute(`**/api/rooms/${room}/messages`);
   });
 
+  test('touch screen: Enter with the "@" list open closes it and sends, as everywhere on this page', async () => {
+    await field().click();
+    await page.keyboard.type('Ping @bo');
+    await page.waitForSelector('.cmp-mentions:not([hidden])');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => [...document.querySelectorAll('.message.own .message-body')].some((b) => b.textContent.includes('Ping')));
+    assert.equal((await mine('Ping @bo')).length, 1, 'sent as typed');
+    assert.equal(await page.locator('.cmp-mentions:not([hidden])').count(), 0, 'the list is closed');
+    assert.equal(await field().innerText(), '');
+  });
+
   test('desktop: Enter in the "@" list chooses the member and sends nothing; Enter without the list sends', async () => {
     const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 } }); // mouse: Enter picks
     await desktop.addInitScript(([r, t]) => { localStorage.setItem(`agent-hub-token-${r}`, t); localStorage.setItem(`agent-hub-name-${r}`, 'Alice'); }, [room, alice]);
