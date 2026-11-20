@@ -76,6 +76,7 @@ describe('The room page and the shared chat modules', () => {
     assert.match(html, /chat\.send\(\{ content, reply_to: replyTo \}\)/);
     assert.match(html, /chat\.decorate\(bodyEl\)/);
     assert.match(html, /kitReady\.then\(connect\)/);
+    assert.match(html, /e\.defaultPrevented \|\| \(chat && chat\.menuOpen\(\)\)/, 'Enter belongs to the open "@" list');
     assert.doesNotMatch(html, /attachMentionAutocomplete|mention-menu\b|memberNames/);
     const ui = await (await fetch(`${BASE_URL}/assets/room-ui.js`)).text();
     assert.doesNotMatch(ui, /attachMentionAutocomplete/);

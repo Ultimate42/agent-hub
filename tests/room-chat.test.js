@@ -123,6 +123,11 @@ describe('The send queue wired to the hub', () => {
     assert.deepEqual(stored(storage), []);
   });
 
+  test('the "@" list is not open before it is attached (the page asks before treating Enter as Send)', async () => {
+    const { chat } = await setup({ fetchImpl: async () => okResponse({}) });
+    assert.equal(chat.menuOpen(), false);
+  });
+
   test('Delete removes a waiting message: it never leaves', async () => {
     const { chat, storage } = await setup({ fetchImpl: async () => { throw new TypeError('Failed to fetch'); } });
     const it = chat.send({ content: 'changed my mind' });

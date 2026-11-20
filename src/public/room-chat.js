@@ -56,6 +56,7 @@ export function createRoomChat({ room, storage = globalThis.localStorage, getMyN
   const colors = createRoomColors(storage, room);
   let members = [];
   let names = [];
+  let menu = null;
 
   const queue = createSendQueue({
     storage, prefix: STORAGE_PREFIX, ...(setTimer ? { setTimer, clearTimer } : {}),
@@ -96,11 +97,14 @@ export function createRoomChat({ room, storage = globalThis.localStorage, getMyN
     /** The "@" completion list on a message field. */
     attachInput({ field, host, changed }) {
       host.style.position ||= 'relative';
-      return attachMentionMenu({
+      menu = attachMentionMenu({
         field, host, changed, labels: LABELS_EN,
         members: () => ({ members: members.map((m) => ({ ...m, color: colors.color(m.name) })), me: getMyName() })
       });
+      return menu;
     },
+    /** True while the "@" list is open: Enter then belongs to the list, not to Send. */
+    menuOpen: () => !!menu?.isOpen(),
     /** Keeps a text message on the device and sends it, once, as soon as the network allows. */
     send({ content, reply_to }) {
       return queue.add({ kind: 'message', thread: room, payload: { content, ...(reply_to ? { reply_to } : {}) } });

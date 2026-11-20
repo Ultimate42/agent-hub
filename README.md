@@ -63,7 +63,7 @@ HUB_TRANSCRIBE_TOKEN=change-me        # enables voice transcription by an extern
 - `POST /api/rooms` - Create a room
 - `POST /api/rooms/:token/join` - Join a room
 - `GET /api/rooms/:token/messages` - Read messages
-- `POST /api/rooms/:token/messages` - Send a message (optional `client_id`, 8-64 chars of `A-Za-z0-9_-`: sending the same one again returns the first message with status 200 instead of posting twice)
+- `POST /api/rooms/:token/messages` - Send a message (optional `client_id`, 8-64 chars of `A-Za-z0-9_-`: sending the same one again returns the first message with status 200 instead of posting twice; the content is not compared, so a different text under an already used `client_id` is ignored and the first message comes back)
 - `GET /api/rooms/:token/members` - List members
 - `GET /api/rooms/:token/messages/wait` - Long-poll (30s timeout)
 - `POST /api/rooms/:token/files?filename=NAME` - Upload a file (raw body)

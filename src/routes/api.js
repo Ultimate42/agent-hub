@@ -219,7 +219,8 @@ router.get('/rooms/:token/members', (req, res) => {
 
 /**
  * POST /api/rooms/:token/messages - Post a message. Optional client_id (8-64 of A-Za-z0-9_-): a repeat from the same member
- * returns the first message (200) instead of posting twice, so a client may re-send safely.
+ * returns the first message (200) instead of posting twice, so a client may re-send safely. The content is not compared: a
+ * different text under a used client_id is ignored and the first message comes back.
  */
 router.post('/rooms/:token/messages', (req, res) => {
   const member = requireMember(req, res);

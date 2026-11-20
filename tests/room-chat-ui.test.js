@@ -142,6 +142,30 @@ describe('Room page: "@" completion, coloured mentions, send queue (real browser
     await page.unroute(`**/api/rooms/${room}/messages`);
   });
 
+  test('desktop: Enter in the "@" list chooses the member and sends nothing; Enter without the list sends', async () => {
+    const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 } }); // mouse: Enter picks
+    await desktop.addInitScript(([r, t]) => { localStorage.setItem(`agent-hub-token-${r}`, t); localStorage.setItem(`agent-hub-name-${r}`, 'Alice'); }, [room, alice]);
+    const dp = await desktop.newPage();
+    try {
+      await dp.goto(`${BASE}/r/${room}`);
+      await dp.waitForSelector('#messages .message');
+      await dp.waitForFunction(() => document.querySelector('.cmp-mentions')); // the completion is attached
+      await dp.locator('#message-input').click();
+      await dp.keyboard.type('Hi @bo');
+      await dp.waitForSelector('.cmp-mentions:not([hidden])');
+      await dp.keyboard.press('Enter');
+      await dp.waitForFunction(() => document.getElementById('message-input').textContent === 'Hi @Bob ');
+      await new Promise((r) => setTimeout(r, 800));
+      assert.equal((await mine('Hi @bo')).length + (await mine('Hi @Bob')).length, 0, 'nothing was sent by the choosing Enter');
+      assert.equal(await dp.locator('#outbox').isHidden(), true, 'nothing was queued either');
+      if (CAPS) await dp.screenshot({ path: path.join(CAPS, '07-desktop-enter-picks.png') });
+      await dp.keyboard.type('please');
+      await dp.keyboard.press('Enter'); // no list open: it sends
+      await dp.waitForFunction(() => [...document.querySelectorAll('.message.own .message-body')].some((b) => b.textContent.includes('please')));
+      assert.equal((await mine('Hi @Bob please')).length, 1);
+    } finally { await desktop.close(); }
+  });
+
   test('a message with a file still goes the direct way (the queue keeps text only in this lot)', async () => {
     await field().click();
     await page.keyboard.type('with a file');

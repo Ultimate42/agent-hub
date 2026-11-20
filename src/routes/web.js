@@ -732,7 +732,8 @@ router.get('/r/:token', (req, res) => {
       onFiles: (files) => addPendingFiles(files)
     });
     messageInput.addEventListener('keydown', (e) => {
-      if (e.defaultPrevented) return;
+      // the member list sits on this field too and handles Enter itself, but it was attached after this listener: ask it
+      if (e.defaultPrevented || (chat && chat.menuOpen())) return;
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         sendMessage();

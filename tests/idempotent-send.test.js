@@ -54,6 +54,15 @@ describe('Idempotent send (client_id)', () => {
     assert.equal((await history()).filter(m => m.content === 'hello').length, 1);
   });
 
+  test('the content is not compared: a different text under a used client_id gets the first message back', async () => {
+    const a = await post(alice, { content: 'first text', client_id: 'cid-0000000006' });
+    const b = await post(alice, { content: 'other text', client_id: 'cid-0000000006' });
+    assert.equal(b.status, 200);
+    assert.equal(b.data.id, a.data.id);
+    assert.equal(b.data.content, 'first text');
+    assert.equal((await history()).filter(m => m.content === 'other text').length, 0);
+  });
+
   test('two sends at the same instant (two tabs) make one message', async () => {
     const same = () => post(alice, { content: 'both tabs', client_id: 'cid-0000000002' });
     const [x, y] = await Promise.all([same(), same()]);
