@@ -1,5 +1,5 @@
-// Room page helpers (served as /assets/room-ui.js): Markdown rendering, @mention autocomplete,
-// voice recording. Kept out of the inline page script to avoid template-literal escaping.
+// Room page helpers (served as /assets/room-ui.js): Markdown rendering, voice recording, the plain-text editor.
+// (The "@" completion and the send queue come from the shared chat modules, see room-chat.js.) Kept out of the inline page script to avoid template-literal escaping.
 
 (function () {
   function esc(str) {
@@ -81,73 +81,6 @@
       html = html.replace(restore, (_, n) => slots[Number(n)]);
     }
     return html;
-  }
-
-  // ---------------------------------------------------------------------------
-  // @mention autocomplete on a textarea
-  // ---------------------------------------------------------------------------
-  function attachMentionAutocomplete(input, getNames) {
-    const menu = document.createElement('div');
-    menu.className = 'mention-menu';
-    menu.style.display = 'none';
-    input.parentNode.style.position = 'relative';
-    input.parentNode.appendChild(menu);
-    let items = [];
-    let active = 0;
-    let start = -1;
-
-    function close() { menu.style.display = 'none'; items = []; }
-
-    function render() {
-      menu.innerHTML = items.map((n, i) =>
-        '<div class="mention-item' + (i === active ? ' active' : '') + '" data-i="' + i + '">@' + esc(n) + '</div>'
-      ).join('');
-      menu.style.display = items.length ? 'block' : 'none';
-    }
-
-    function pick(i) {
-      const name = items[i];
-      if (name === undefined) return;
-      const caret = input.selectionStart;
-      const before = input.value.slice(0, start) + '@' + name + ' ';
-      input.value = before + input.value.slice(caret);
-      input.selectionStart = input.selectionEnd = before.length;
-      close();
-      input.focus();
-    }
-
-    input.addEventListener('input', () => {
-      const upto = input.value.slice(0, input.selectionStart);
-      const m = upto.match(/(^|\s)@([^\s@]*)$/);
-      if (!m) return close();
-      start = upto.length - m[2].length - 1;
-      const q = m[2].toLowerCase();
-      items = getNames().filter(n => n.toLowerCase().startsWith(q)).slice(0, 8);
-      active = 0;
-      render();
-    });
-    input.addEventListener('blur', () => setTimeout(close, 150));
-    menu.addEventListener('mousedown', (e) => {
-      const el = e.target.closest('.mention-item');
-      if (el) { e.preventDefault(); pick(Number(el.dataset.i)); }
-    });
-
-    // Returns true when the key was used by the menu (caller must not send the message)
-    return function handleKey(e) {
-      if (!items.length || menu.style.display === 'none') return false;
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        active = (active + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length;
-        render();
-      } else if (e.key === 'Enter' || e.key === 'Tab') {
-        pick(active);
-      } else if (e.key === 'Escape') {
-        close();
-      } else {
-        return false;
-      }
-      e.preventDefault();
-      return true;
-    };
   }
 
   // ---------------------------------------------------------------------------
@@ -377,5 +310,5 @@
     else alert('No image in the clipboard.');
   }
 
-  window.RoomUI = { renderMarkdown, attachMentionAutocomplete, toggleRecording, beep, createPlainEditor, pasteClipboardImages };
+  window.RoomUI = { renderMarkdown, toggleRecording, beep, createPlainEditor, pasteClipboardImages };
 })();

@@ -1,0 +1,16 @@
+{
+  "name": "central-chat",
+  "files": [
+    "people.js",
+    "mention-menu.js",
+    "mention-mark.js",
+    "room-reconcile.js",
+    "send-queue.js",
+    "tests/people.test.js",
+    "tests/room-reconcile.test.js",
+    "tests/send-queue.test.js",
+    "README.md",
+    "CHECKSUMS.json",
+    ".chat-kit-export.json"
+  ]
+}

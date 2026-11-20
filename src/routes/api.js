@@ -218,7 +218,9 @@ router.get('/rooms/:token/members', (req, res) => {
 });
 
 /**
- * POST /api/rooms/:token/messages - Post a message
+ * POST /api/rooms/:token/messages - Post a message. Optional client_id (8-64 of A-Za-z0-9_-): a repeat from the same member
+ * returns the first message (200) instead of posting twice, so a client may re-send safely. The content is not compared: a
+ * different text under a used client_id is ignored and the first message comes back.
  */
 router.post('/rooms/:token/messages', (req, res) => {
   const member = requireMember(req, res);
@@ -229,13 +231,14 @@ router.post('/rooms/:token/messages', (req, res) => {
     return res.status(403).json({ error: 'Access denied' });
   }
 
-  const { content, type, reply_to, attachments } = req.body || {};
-  const result = postMessage(member, { content, type, reply_to, attachments });
+  const { content, type, reply_to, attachments, client_id } = req.body || {};
+  const result = postMessage(member, { content, type, reply_to, attachments, client_id });
   if (!result.ok) {
     return res.status(result.status).json({ error: result.error });
   }
 
-  res.status(201).json(result.message);
+  // a repeated client_id answers 200 with the message posted the first time
+  res.status(result.duplicate ? 200 : 201).json(result.message);
 });
 
 /**

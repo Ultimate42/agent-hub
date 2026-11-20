@@ -189,6 +189,19 @@ if (!wakeCols.includes('allow_private')) {
   })();
 }
 
+// Migration (idempotent): the client_id a sending page attaches to a message, so that a re-send (offline queue, lost answer)
+// returns the first message instead of posting twice. Kept 7 days.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS client_sends (
+    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    client_id TEXT NOT NULL,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (member_id, client_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_client_sends_created ON client_sends(created_at);
+`);
+
 const messageCols = db.prepare('PRAGMA table_info(messages)').all().map(c => c.name);
 if (!messageCols.includes('edited_at')) {
   db.exec(`
@@ -322,6 +335,11 @@ const stmts = {
   updateRoomSettings: db.prepare(`
     UPDATE rooms SET settings = ? WHERE id = ?
   `),
+
+  // Idempotent sends
+  getClientSend: db.prepare('SELECT message_id FROM client_sends WHERE member_id = ? AND client_id = ?'),
+  addClientSend: db.prepare('INSERT OR IGNORE INTO client_sends (member_id, client_id, message_id, created_at) VALUES (?, ?, ?, ?)'),
+  purgeClientSends: db.prepare('DELETE FROM client_sends WHERE created_at < ?'),
 
   // Messages
   createMessage: db.prepare(`
@@ -728,6 +746,17 @@ export const database = {
   createMessage(roomId, memberId, type, content, replyTo = null) {
     const result = stmts.createMessage.run(roomId, memberId, type, content, replyTo);
     return result.lastInsertRowid;
+  },
+
+  /** The id of the message this member already posted under this client_id, or undefined. */
+  findClientSend(memberId, clientId) {
+    return stmts.getClientSend.get(memberId, clientId)?.message_id;
+  },
+
+  /** Remembers client_id -> message for 7 days (older rows are dropped on the way). */
+  rememberClientSend(memberId, clientId, messageId, now = Date.now()) {
+    stmts.purgeClientSends.run(now - 7 * 24 * 3600e3);
+    stmts.addClientSend.run(memberId, clientId, messageId, now);
   },
 
   getMessages(roomId, limit = 50) {
