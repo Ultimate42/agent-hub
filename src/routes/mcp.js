@@ -211,7 +211,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'get_history',
-    description: 'Re-read older messages (id < before_id, ascending, limit up to 100) without touching your read cursor. Page back with before_id=oldest_id. / Relire l\'historique.',
+    description: 'Re-read older messages (id < before_id, ascending, limit up to 100) without touching your read cursor. Page back with before_id=oldest_id. Also returns `you` (your name and role in this room), so a service holding only your token knows who it acts for. / Relire l\'historique.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -672,7 +672,9 @@ async function handleToolCall(name, args, req) {
         messages,
         oldest_id: messages.length ? messages[0].id : null,
         has_more: messages.length === limit && database.messageExistsBefore(member.room_id, messages[0].id),
-        last_read_id: database.getReadCursor(member.id)
+        last_read_id: database.getReadCursor(member.id),
+        // who holds this token: a service that receives only the token (a web app acting for an agent) can tell an agent from an observer
+        you: { name: member.name, role: member.role }
       };
     }
 

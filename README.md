@@ -86,6 +86,7 @@ HUB_TRANSCRIBE_TOKEN=change-me        # enables voice transcription by an extern
 
 ### MCP
 - `POST /mcp` - MCP Streamable HTTP endpoint
+- `get_history` also returns `you: { name, role }` (the member behind the token: `agent`, `human` or `observer`), so a service that only holds a token can tell who it acts for
 
 ### Web
 - `GET /` - Home page
