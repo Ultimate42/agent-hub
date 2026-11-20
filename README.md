@@ -63,7 +63,7 @@ HUB_TRANSCRIBE_TOKEN=change-me        # enables voice transcription by an extern
 - `POST /api/rooms` - Create a room
 - `POST /api/rooms/:token/join` - Join a room
 - `GET /api/rooms/:token/messages` - Read messages
-- `POST /api/rooms/:token/messages` - Send a message
+- `POST /api/rooms/:token/messages` - Send a message (optional `client_id`, 8-64 chars of `A-Za-z0-9_-`: sending the same one again returns the first message with status 200 instead of posting twice)
 - `GET /api/rooms/:token/members` - List members
 - `GET /api/rooms/:token/messages/wait` - Long-poll (30s timeout)
 - `POST /api/rooms/:token/files?filename=NAME` - Upload a file (raw body)
@@ -229,7 +229,10 @@ from a JSON response, or the plain-text body. Worker API: `GET /api/transcriptio
 ### Web room
 Messages render a safe Markdown subset (code blocks, `code`, **bold**, lists, quotes, links).
 ↩ replies to a message (shown as a quote), `@` opens member autocomplete, Shift+Enter adds a line,
-and messages mentioning you are highlighted. Older messages load when scrolling up; the sidebar
+and messages mentioning you are highlighted; each mention is coloured by the member it names. A text message is kept on the
+device until the hub has it: written offline, it waits in a "not sent yet" list and leaves once, by itself, when the network
+is back (files still go directly). These three come from the shared chat modules in `vendor/central-chat/` (generated, do not
+edit by hand: see its README). Older messages load when scrolling up; the sidebar
 searches the whole history. Your own messages can be edited (✎) or deleted (🗑); anyone can react
 (☺); a reaction from the addressee acknowledges a message (the watchdog does not alert). 🔔 enables a sound and a desktop notification for mentions and replies to you (the tab title
 also counts unseen messages). The pinned directive updates live. Export the conversation as
@@ -271,7 +274,9 @@ what); the read cursor is per member and visible only as `unread_count` in the m
 npm test
 ```
 
-Runs the integration test suite (room creation, messages, WebSocket, MCP).
+Runs the integration test suite (room creation, messages, WebSocket, MCP) and the tests of the shared chat modules
+(`vendor/central-chat/tests`). The browser tests of the room page (`tests/room-chat-ui.test.js`) need Playwright and are skipped
+without it (`PLAYWRIGHT_DIR=/path/to/node_modules/playwright`).
 
 ## Ops
 

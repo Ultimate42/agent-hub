@@ -3,17 +3,37 @@ import { Router } from 'express';
 import { database } from '../db.js';
 import { config } from '../config.js';
 import { escapeHtml } from '../utils/security.js';
-import { readFileSync } from 'fs';
+import { readFileSync, readdirSync } from 'fs';
 
 const ROOM_UI_JS = readFileSync(new URL('../public/room-ui.js', import.meta.url), 'utf8');
+const ROOM_CHAT_JS = readFileSync(new URL('../public/room-chat.js', import.meta.url), 'utf8');
+// The shared chat modules (vendor/central-chat, generated: see its README). Read once; only the files found there are served.
+const CHAT_KIT = new Map();
+try {
+  const dir = new URL('../../vendor/central-chat/', import.meta.url);
+  for (const f of readdirSync(dir)) if (/^[a-z][a-z-]*\.js$/.test(f)) CHAT_KIT.set(f, readFileSync(new URL(f, dir), 'utf8'));
+} catch { /* no vendor folder: the page works without completion and without the send queue */ }
 
 const router = Router();
 
 /**
- * GET /assets/room-ui.js - Room page helpers (Markdown, @mentions, voice recording)
+ * GET /assets/room-ui.js - Room page helpers (Markdown, voice recording, plain-text editor)
  */
 router.get('/assets/room-ui.js', (req, res) => {
   res.type('application/javascript').set('Cache-Control', 'public, max-age=300').send(ROOM_UI_JS);
+});
+
+/**
+ * GET /src/public/room-chat.js and /vendor/central-chat/:file - the room page's glue and the shared chat modules (ES modules).
+ * The URLs repeat the repository paths so that the glue's relative imports are the same in the browser and in the tests.
+ */
+router.get('/src/public/room-chat.js', (req, res) => {
+  res.type('application/javascript').set('Cache-Control', 'no-cache').send(ROOM_CHAT_JS);
+});
+router.get('/vendor/central-chat/:file', (req, res) => {
+  const source = CHAT_KIT.get(req.params.file);
+  if (!source) return res.status(404).type('text/plain').send('Not found');
+  res.type('application/javascript').set('Cache-Control', 'no-cache').send(source);
 });
 
 /**
@@ -409,9 +429,20 @@ router.get('/r/:token', (req, res) => {
     .search-result .meta { color: #888; }
     #reply-bar { display: none; padding: 6px 15px; font-size: 0.85em; color: #aaa; background: var(--card); border-top: 1px solid var(--code-bg); }
     #reply-bar button { background: none; border: none; color: var(--text); cursor: pointer; margin-left: 8px; }
-    .mention-menu { position: absolute; bottom: 100%; left: 60px; background: var(--card); border: 1px solid var(--accent); border-radius: 6px; min-width: 180px; max-height: 220px; overflow-y: auto; z-index: 10; }
-    .mention-item { padding: 6px 10px; cursor: pointer; }
-    .mention-item.active, .mention-item:hover { background: var(--code-bg); color: var(--accent); }
+    .cmp-mentions { position: absolute; left: 8px; right: 8px; bottom: calc(100% + 6px); max-width: 26rem; max-height: 15.5rem; overflow-y: auto; z-index: 10; padding: 6px; background: var(--card); border: 1px solid var(--accent); border-radius: 12px; box-shadow: 0 8px 24px rgba(0,0,0,.45); }
+    .cmp-mentions[hidden] { display: none; }
+    .cmp-mention { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 6px 12px; border-radius: 8px; cursor: pointer; }
+    .cmp-mention.on, .cmp-mention:hover { background: var(--code-bg); }
+    .cmp-mention-dot { flex: none; width: 12px; height: 12px; border-radius: 50%; background: #888; }
+    .cmp-mention-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+    .cmp-mention-role { flex: none; font-size: 0.8em; color: #888; }
+    .mention { color: var(--mw, var(--accent)); background: color-mix(in srgb, var(--mw, var(--accent)) 16%, transparent); border-radius: 6px; padding: 0 0.3em; font-weight: 600; }
+    .mention.me { color: var(--bg); background: var(--accent); font-weight: 700; }
+    #outbox { padding: 0 15px; }
+    #outbox .message.pending { opacity: .8; border: 1px dashed var(--accent); }
+    .pending-status { font-size: 0.8em; color: #aaa; margin-top: 4px; }
+    .pending-status.failed { color: #e5484d; }
+    .pending-status .header-btn { margin: 0 0 0 4px; padding: 2px 8px; }
     .messages-container.dragover { outline: 2px dashed var(--accent); outline-offset: -6px; }
     .message.other { background: var(--msg-other); }
     .message.system {
@@ -636,6 +667,7 @@ router.get('/r/:token', (req, res) => {
     <div class="messages-container">
       <div id="directive"></div>
       <div id="messages"></div>
+      <div id="outbox" hidden></div>
       <div id="pending-files"></div>
       <div id="reply-bar"></div>
       <div class="input-area">
@@ -674,17 +706,33 @@ router.get('/r/:token', (req, res) => {
     let memberToken = localStorage.getItem('agent-hub-token-' + roomToken);
     let memberName = localStorage.getItem('agent-hub-name-' + roomToken);
     let ws = null;
-    let memberNames = [];
     const messagesById = new Map();
     let replyTo = null;
 
-    // Textarea: Enter sends, Shift+Enter new line, @ opens the member menu
+    // The shared chat modules: "@" completion, coloured mentions, the send queue. Without them (import failed) the page still
+    // works: no completion, and messages are sent directly. The room connects once they are known, so that no message is drawn
+    // before they can colour it.
+    let chat = null;
+    const kitReady = import('/src/public/room-chat.js').then((kit) => {
+      chat = kit.createRoomChat({
+        room: roomToken,
+        getMyName: () => memberName,
+        onSent: (msg) => addMessage(msg),
+        onChange: (items) => kit.renderOutbox(document.getElementById('outbox'), items, {
+          retry: (id) => chat.retry(id), remove: (id) => chat.remove(id), online: navigator.onLine
+        })
+      });
+      chat.attachInput({ field: messageInput.el, host: messageInput.el.parentNode });
+      chat.start(window);
+      return chat;
+    }).catch((err) => { console.error('Chat modules unavailable:', err); return null; });
+
+    // Message field: Enter sends, Shift+Enter new line, @ opens the member list (the list handles Enter itself and prevents its default)
     const messageInput = RoomUI.createPlainEditor(document.getElementById('message-input'), {
       onFiles: (files) => addPendingFiles(files)
     });
-    const mentionKey = RoomUI.attachMentionAutocomplete(messageInput, () => memberNames);
     messageInput.addEventListener('keydown', (e) => {
-      if (mentionKey(e)) return;
+      if (e.defaultPrevented) return;
       if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         sendMessage();
@@ -725,7 +773,7 @@ router.get('/r/:token', (req, res) => {
 
     function mentionsMe(content) {
       if (!memberName || !content) return false;
-      return content.toLowerCase().includes('@' + memberName.toLowerCase());
+      return chat ? chat.mentionsMe(content) : content.toLowerCase().includes('@' + memberName.toLowerCase());
     }
 
     const baseTitle = document.title;
@@ -949,7 +997,7 @@ router.get('/r/:token', (req, res) => {
     // Check if already have a token
     if (memberToken && memberName) {
       document.getElementById('join-form').style.display = 'none';
-      connect();
+      kitReady.then(connect);
     }
 
     function copyCode(btn) {
@@ -980,7 +1028,7 @@ router.get('/r/:token', (req, res) => {
           localStorage.setItem('agent-hub-token-' + roomToken, memberToken);
           localStorage.setItem('agent-hub-name-' + roomToken, memberName);
           document.getElementById('join-form').style.display = 'none';
-          connect();
+          kitReady.then(connect);
         } else {
           errorEl.textContent = data.error;
         }
@@ -1033,7 +1081,8 @@ router.get('/r/:token', (req, res) => {
         });
         const data = await res.json();
         if (res.ok) {
-          memberNames = data.members.filter(m => !m.is_you).map(m => m.name);
+          // new names: the messages already drawn are drawn again, so that their mentions get their colours
+          if (chat && chat.setMembers(data.members)) for (const id of messagesById.keys()) rerender(id);
           const container = document.getElementById('members');
           container.innerHTML = data.members.map(m =>
             '<div class="member"><strong>' + escapeHtml(m.name) + '</strong>' +
@@ -1149,6 +1198,8 @@ router.get('/r/:token', (req, res) => {
         '<span class="message-time">' + time + (msg.edited_at && !msg.deleted ? '<span class="edited">(edited)</span>' : '') + '</span>' +
         '</div>' + quote + body +
         (msg.deleted ? '' : renderAttachments(msg.attachments) + renderReactions(msg));
+      const bodyEl = div.querySelector('.message-body');
+      if (chat && bodyEl && !msg.deleted) chat.decorate(bodyEl);
     }
 
     function formatSize(n) {
@@ -1323,6 +1374,14 @@ router.get('/r/:token', (req, res) => {
       const input = messageInput;
       const content = input.value.trim();
       if (!content && pendingFiles.length === 0) return;
+
+      // A text message is kept on the device first and sent by the queue: offline, it waits and leaves once, by itself
+      if (chat && content && pendingFiles.length === 0) {
+        chat.send({ content, reply_to: replyTo });
+        input.value = '';
+        cancelReply();
+        return;
+      }
 
       try {
         const attachments = [];

@@ -214,14 +214,25 @@ export function sanitizeName(name) {
 // Unified message posting (REST, MCP and WebSocket)
 // ---------------------------------------------------------------------------
 
+/** A client_id is 8 to 64 characters of letters, digits, _ and - (the page makes one per message). */
+export const validClientId = (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(v);
+
 /**
  * Validate, store and publish a message.
  * @returns {{ok: true, message: object} | {ok: false, status: number, error: string}}
  */
-export function postMessage(member, { content, type = 'message', reply_to, attachments, applyDirective = false } = {}) {
+export function postMessage(member, { content, type = 'message', reply_to, attachments, applyDirective = false, client_id } = {}) {
   const fail = (status, error) => ({ ok: false, status, error });
 
   if (!member.permissions.includes('w')) return fail(403, 'Write permission required');
+
+  // Idempotent send: the same client_id from the same member returns the message already posted (no second copy, no new event)
+  const clientId = validClientId(client_id) ? client_id : null;
+  if (clientId) {
+    const earlier = database.findClientSend(member.id, clientId);
+    const msg = earlier && database.getMessage(earlier);
+    if (msg) return { ok: true, duplicate: true, message: publicMessage(msg) };
+  }
 
   const room = database.getRoomById(member.room_id);
   if (!room) return fail(404, 'Room not found');
@@ -263,6 +274,7 @@ export function postMessage(member, { content, type = 'message', reply_to, attac
     messageId = database.db.transaction(() => {
       const id = Number(database.createMessage(room.id, member.id, type, content, replyTo));
       if (files.ids.length > 0) database.linkAttachments(id, files.ids);
+      if (clientId) database.rememberClientSend(member.id, clientId, id);
       return id;
     })();
   } catch (err) {
