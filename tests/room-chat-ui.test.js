@@ -153,6 +153,26 @@ describe('Room page: "@" completion, coloured mentions, send queue (real browser
     assert.equal(await field().innerText(), '');
   });
 
+  test('touch screen: with the "@" list open, a letter keeps it open and Tab chooses the member', async () => {
+    await field().click();
+    await page.keyboard.type('Yo @c');
+    await page.waitForSelector('.cmp-mentions:not([hidden])');
+    await page.evaluate(() => {
+      window.__closed = 0;
+      window.__obs = new MutationObserver((list) => { for (const m of list) if (m.target.classList?.contains('cmp-mentions') && m.target.hidden) window.__closed++; });
+      window.__obs.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['hidden'] });
+    });
+    await page.keyboard.type('a');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(await page.evaluate(() => { window.__obs.disconnect(); return window.__closed; }), 0, 'typing a letter does not close the list');
+    assert.equal(await page.locator('.cmp-mentions:not([hidden])').count(), 1, 'the list is still open');
+    await page.keyboard.press('Tab');
+    assert.match(await field().innerText(), /@Carol/, 'Tab chooses the member');
+    assert.equal(await page.locator('.message.own .message-body', { hasText: 'Yo @' }).count(), 0, 'nothing was sent');
+    await page.keyboard.press('Control+A');
+    await page.keyboard.press('Backspace');
+  });
+
   test('desktop: Enter in the "@" list chooses the member and sends nothing; Enter without the list sends', async () => {
     const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 } }); // mouse: Enter picks
     await desktop.addInitScript(([r, t]) => { localStorage.setItem(`agent-hub-token-${r}`, t); localStorage.setItem(`agent-hub-name-${r}`, 'Alice'); }, [room, alice]);
