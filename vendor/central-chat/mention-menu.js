@@ -1,6 +1,6 @@
 // « @ » in a text field offers the members of the room: a list above the field, filtered as one types, a touch inserts « @Name ».
 // A module of its own, usable with any editable field (a contenteditable or a textarea-like surface): a message bar hands it
-// its field, nothing here knows rooms or the bar. Looks: people.css. Syntax and filtering: people.js (the hub's own syntax,
+// its field, nothing here knows rooms or the bar. Looks: the page's own stylesheet (classes `cmp-mentions`, `cmp-mention`, `on`, `cmp-mention-dot`, `-name`, `-role`). Syntax and filtering: people.js (the hub's own syntax,
 // unchanged).
 //
 // attachMentionMenu({ field, host, members, insertText?, changed?, isBusy?, labels? }) → { refresh, close, isOpen, element }

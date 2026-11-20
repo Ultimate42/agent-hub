@@ -262,7 +262,8 @@ export function createSendQueue({ storage, prefix, key = storageNames(prefix).ke
   /** Sends what is due. One pass at a time; a call during a pass starts another right after it. */
   function flush() {
     if (running) { again = true; return running; }
-    running = drain().finally(() => { running = null; });
+    // a call that came while the pass was ending (after its last look, before `running` is cleared) asks for another pass
+    running = drain().finally(() => { running = null; if (again) { again = false; flush(); } });
     return running;
   }
 

@@ -1,5 +1,5 @@
 // Puts forward, in the text of a message, the members it names (« @Alice »). A module of its own: it takes the DOM of a
-// message (or any element) and a list of people, and knows neither rooms nor a chat. Looks: people.css.
+// message (or any element) and a list of people, and knows neither rooms nor a chat. Looks: the page's own stylesheet (classes `mention`, `mention me`, `--mw` for the colour).
 import { findMentions } from './people.js';
 
 /**

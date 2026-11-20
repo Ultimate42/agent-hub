@@ -470,3 +470,29 @@ describe('Failure reasons in another language', () => {
     assert.equal(errorText({}, REASONS_FR), 'coupure réseau');
   });
 });
+
+describe('An add() made while a pass is ending', () => {
+  test('an item added a few microtasks after a send settles is sent, whatever the moment (no wait for the next wake-up)', async () => {
+    for (let delay = 0; delay <= 10; delay++) {
+      const srv = server(), c = clock();
+      const { q } = make({ server: srv, clock: c });
+      q.add({ kind: 'message', thread: 1, payload: { content: 'first' } });
+      let p = Promise.resolve();
+      for (let i = 0; i < delay; i++) p = p.then(() => {});
+      await p;
+      q.add({ kind: 'message', thread: 1, payload: { content: 'second' } });
+      await settle(); await settle();
+      assert.deepEqual(srv.got.map((g) => g.content), ['first', 'second'], `delay ${delay}`);
+      assert.equal(q.list().length, 0, `delay ${delay}`);
+    }
+  });
+
+  test('a flush on an empty queue followed at once by an add() does not strand the item', async () => {
+    const srv = server();
+    const { q } = make({ server: srv });
+    q.flush();
+    q.add({ kind: 'message', thread: 1, payload: { content: 'right after' } });
+    await settle(); await settle();
+    assert.deepEqual(srv.got.map((g) => g.content), ['right after']);
+  });
+});
