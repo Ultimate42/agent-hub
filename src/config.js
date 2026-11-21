@@ -175,6 +175,10 @@ export const config = {
   maxRoomsPerHour: 10,
   rateLimitPerMinute: parseInt(process.env.HUB_RATE_LIMIT_PER_MINUTE || '60', 10),
   longPollTimeout: 30000, // 30 seconds
+  // Reactions humans put on a member's messages come with its next delivery; a long-poll that waits is woken after this
+  // pause (HUB_REACTION_BATCH_MS, default 2000 ms; 0 = at once) so that reactions in quick succession arrive together.
+  reactionBatchMs: Number.isFinite(parseInt(process.env.HUB_REACTION_BATCH_MS, 10)) ? Math.max(0, parseInt(process.env.HUB_REACTION_BATCH_MS, 10)) : 2000,
+  maxReactionsPerDelivery: 50,
 
   // CORS
   corsOrigins: process.env.CORS_ORIGINS

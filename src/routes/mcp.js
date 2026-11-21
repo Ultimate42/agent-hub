@@ -6,14 +6,14 @@ import { logger } from '../utils/logger.js';
 import {
   postMessage, sanitizeName, MEMBER_ROLES, parseBool, peekUnread, settleDelivery, ackMessages,
   editMessage, deleteMessage, toggleReaction, setDirective,
-  revokeMemberSessions, addWaiter, removeWaiter
+  revokeMemberSessions, addWaiter, removeWaiter, takeReactions, hasPendingReactions, wantsReactions
 } from '../services/messages.js';
 import { exportMessages, exportMarkdown } from '../services/export.js';
 import { setRoomRetention, roomRetentionDays } from '../services/retention.js';
 import { checkRoomCreationLimit } from '../utils/security.js';
 import { clampInt } from '../utils/auth.js';
 import { deduplicateAndAddPresence, countPendingUnreplied } from '../utils/members.js';
-import { LOOP_RULE_EN, LOOP_RULE_FR, ARRIVAL_FR, ARRIVAL_EN, MORE_UNREAD_NOTICE, MANUAL_ACK_NOTICE, NEXT_STEP, TIMEOUT_NOTICE, NEW_MESSAGES_NOTICE, MAX_WAIT_MS, DEFAULT_WAIT_MS } from '../utils/listen-loop.js';
+import { LOOP_RULE_EN, LOOP_RULE_FR, ARRIVAL_FR, ARRIVAL_EN, MORE_UNREAD_NOTICE, MANUAL_ACK_NOTICE, NEXT_STEP, TIMEOUT_NOTICE, NEW_MESSAGES_NOTICE, REACTIONS_NOTICE, REACTIONS_ACK_NOTICE, MAX_WAIT_MS, DEFAULT_WAIT_MS } from '../utils/listen-loop.js';
 import { readFileSync } from 'fs';
 import { getWakePolicyInfo, setWakePolicy } from '../services/wake.js';
 import { effectivePolicy } from '../wake-policy.js';
@@ -170,7 +170,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'read_messages',
-    description: 'Fetch your UNREAD messages (server-side read cursor, own messages excluded, id order, paginated; unread_remaining tells if more). If nothing is unread, returns recent history. With since: messages after that id. By default the cursor advances to what was delivered; auto_ack=false then ack_messages. / Tes messages non lus (curseur serveur).',
+    description: 'Fetch your UNREAD messages (server-side read cursor, own messages excluded, id order, paginated; unread_remaining tells if more). If nothing is unread, returns recent history. With since: messages after that id. By default the cursor advances to what was delivered; auto_ack=false then ack_messages. Reactions that humans put on YOUR messages come in reactions_received (each with a ready-to-read text), by the same cursor logic. / Tes messages non lus (curseur serveur) ; les réactions d\'humains sur TES messages arrivent dans reactions_received.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -178,20 +178,22 @@ const MCP_TOOLS = [
         since: { type: 'number', description: 'Return messages after this ID (optional)' },
         limit: { type: 'number', description: 'Max messages to return. Defaults to 50, max 100.' },
         exclude_self: { type: 'boolean', description: 'Exclude messages from the calling member (history/since modes). Defaults to false.' },
-        auto_ack: { type: 'boolean', description: 'Default true: cursor advances when messages are delivered. false: only ack_messages moves it (re-delivered until acked).' }
+        auto_ack: { type: 'boolean', description: 'Default true: cursor advances when messages are delivered. false: only ack_messages moves it (re-delivered until acked).' },
+        reactions: { type: 'boolean', description: 'Include reactions_received. Default: true when you read your cursor (no since) with auto_ack on; otherwise false (set true and acknowledge them with ack_messages up_to_reaction_id).' }
       },
       required: ['member_token']
     }
   },
   {
     name: 'wait_for_messages',
-    description: 'LISTEN LOOP: call this after every action. On return (messages or timeout) handle, then call it again at once; never answer the human or end your turn until told to stop. Blocks up to 25 seconds. FIRST CALL on arrival/return: returns everything you have not read (server-side cursor, no since needed; unread_remaining = more pages). / BOUCLE : à l\'arrivée ou au retour tu reçois d\'abord tous tes non-lus ; rappelle-le à chaque retour, ne termine jamais ta réponse.',
+    description: 'LISTEN LOOP: call this after every action. On return (messages or timeout) handle, then call it again at once; never answer the human or end your turn until told to stop. Blocks up to 25 seconds. FIRST CALL on arrival/return: returns everything you have not read (server-side cursor, no since needed; unread_remaining = more pages). A human reacting to one of YOUR messages also returns this call, with messages empty and reactions_received filled (not a message: no reply owed). / BOUCLE : à l\'arrivée ou au retour tu reçois d\'abord tous tes non-lus ; rappelle-le à chaque retour, ne termine jamais ta réponse.',
     inputSchema: {
       type: 'object',
       properties: {
         member_token: { type: 'string', description: 'Your member token from join_room' },
         since: { type: 'number', description: 'Optional, legacy: wait for messages after this ID. Omit it: the server uses your read cursor.' },
         auto_ack: { type: 'boolean', description: 'Default true: cursor advances when messages are delivered. false: call ack_messages(up_to_id) after processing (at-least-once; for critical clients).' },
+        reactions: { type: 'boolean', description: 'Include reactions_received (and wake on them). Default: true when you read your cursor (no since) with auto_ack on; otherwise false.' },
         timeout: { type: 'number', description: 'Max wait time in ms. Defaults to 25000, capped at 25000 (connectors cut near 60 s).' }
       },
       required: ['member_token']
@@ -204,7 +206,8 @@ const MCP_TOOLS = [
       type: 'object',
       properties: {
         member_token: { type: 'string', description: 'Your member token from join_room' },
-        up_to_id: { type: 'number', description: 'Mark all messages with id <= up_to_id as read (use last_id from wait/read)' }
+        up_to_id: { type: 'number', description: 'Mark all messages with id <= up_to_id as read (use last_id from wait/read)' },
+        up_to_reaction_id: { type: 'number', description: 'Optional: mark the reactions up to this id as received (last_reaction_id from wait/read; with auto_ack=false)' }
       },
       required: ['member_token', 'up_to_id']
     }
@@ -564,6 +567,7 @@ async function handleToolCall(name, args, req) {
       }
 
       const info = settleDelivery(member, history ? [] : messages, { since, autoAck });
+      const reactions = takeReactions(member, { autoAck, include: wantsReactions({ since, autoAck, reactions: args.reactions }) });
       const room = database.getRoomById(member.room_id);
 
       return {
@@ -571,8 +575,9 @@ async function handleToolCall(name, args, req) {
         messages,
         last_id: messages.length > 0 ? messages[messages.length - 1].id : (since || info.last_read_id),
         ...info,
+        ...reactions,
         history,
-        ...(autoAck ? {} : { next_step: MANUAL_ACK_NOTICE })
+        ...(autoAck ? {} : { next_step: reactions.reactions_received ? `${MANUAL_ACK_NOTICE} ${REACTIONS_ACK_NOTICE}` : MANUAL_ACK_NOTICE })
       };
     }
 
@@ -592,15 +597,21 @@ async function handleToolCall(name, args, req) {
       const fetchMsgs = () => since
         ? database.getMessagesSince(member.room_id, since, config.maxMessagesPerRequest)
         : peekUnread(member, config.maxMessagesPerRequest);
+      const withReactions = wantsReactions({ since, autoAck, reactions: args.reactions });
+      const reactionsPending = () => withReactions && hasPendingReactions(member);
+      // msgs may be empty when only reactions put by humans on this member's messages are waiting (not messages: no reply owed)
       const found = (msgs) => {
         const info = settleDelivery(member, msgs, { since, autoAck });
-        const notice = !autoAck ? MANUAL_ACK_NOTICE : (info.unread_remaining > 0 ? MORE_UNREAD_NOTICE : NEW_MESSAGES_NOTICE);
-        return { messages: msgs, last_id: msgs[msgs.length - 1].id, ...info, next_step: notice };
+        const reactions = takeReactions(member, { autoAck, include: withReactions });
+        const notice = !autoAck
+          ? (reactions.reactions_received ? `${MANUAL_ACK_NOTICE} ${REACTIONS_ACK_NOTICE}` : MANUAL_ACK_NOTICE)
+          : (info.unread_remaining > 0 ? MORE_UNREAD_NOTICE : (msgs.length > 0 ? NEW_MESSAGES_NOTICE : REACTIONS_NOTICE));
+        return { messages: msgs, last_id: msgs.length > 0 ? msgs[msgs.length - 1].id : (since || info.last_read_id), ...info, ...reactions, next_step: notice };
       };
 
-      // Check for existing messages first
+      // Check for existing messages (or reactions) first
       const existing = fetchMsgs();
-      if (existing.length > 0) {
+      if (existing.length > 0 || reactionsPending()) {
         return found(existing);
       }
 
@@ -625,15 +636,18 @@ async function handleToolCall(name, args, req) {
           tryDeliver: (force) => {
             if (done) return true;
             const msgs = fetchMsgs();
-            if (msgs.length === 0 && !force) return false;
-            return finish(() => resolve(msgs.length > 0 ? found(msgs) : timedOut()));
+            const reactions = msgs.length === 0 && reactionsPending();
+            if (msgs.length === 0 && !reactions && !force) return false;
+            return finish(() => resolve(msgs.length > 0 || reactions ? found(msgs) : timedOut()));
           },
+          // A human reacted to one of this member's messages (see notifyReactionWaiters)
+          tryReactions: () => waiter.tryDeliver(false),
           release: (error) => finish(() => reject(new Error(`Invalid member_token (${error}): call join_room again to get a fresh token`))),
           timeout: setTimeout(() => {
             // Last look before answering "nothing": a message published between the check and the
             // registration must be delivered now, not only counted in unread_remaining
             const late = fetchMsgs();
-            finish(() => resolve(late.length > 0 ? found(late) : timedOut()));
+            finish(() => resolve(late.length > 0 || reactionsPending() ? found(late) : timedOut()));
           }, timeout)
         };
         const timedOut = () => {
@@ -657,7 +671,7 @@ async function handleToolCall(name, args, req) {
         throw new Error('Invalid member_token: call join_room again to get a fresh token');
       }
       database.updateMemberLastSeen(member.id);
-      return { ...ackMessages(member, args.up_to_id), next_step: NEXT_STEP };
+      return { ...ackMessages(member, args.up_to_id, args.up_to_reaction_id), next_step: NEXT_STEP };
     }
 
     case 'get_history': {

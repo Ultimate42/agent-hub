@@ -2,6 +2,8 @@ import Database from 'better-sqlite3';
 import { config } from './config.js';
 import { logger } from './utils/logger.js';
 import { isPrivateHost } from './utils/net.js';
+import { HUMAN_ROLES } from './wake-policy.js';
+import { excerpt } from './utils/excerpt.js';
 import { existsSync, mkdirSync } from 'fs';
 import { dirname } from 'path';
 
@@ -221,6 +223,16 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_reactions_message ON reactions(message_id);
 `);
 
+// Migration (idempotent): per-member reaction cursor, the counterpart of last_read_id for reactions that humans put on
+// a member's messages (reactions.id never goes backwards). Existing members start at the newest reaction: what was
+// already there before is not delivered as news.
+if (!db.prepare('PRAGMA table_info(members)').all().some(c => c.name === 'last_reaction_id')) {
+  db.transaction(() => {
+    db.exec('ALTER TABLE members ADD COLUMN last_reaction_id INTEGER');
+    db.exec('UPDATE members SET last_reaction_id = COALESCE((SELECT MAX(id) FROM reactions), 0)');
+  })();
+}
+
 // Migration (once): rooms that must never expire when room retention is introduced, listed by id in
 // HUB_RETENTION_KEEP_ROOMS ("12,15"; a deployment setting, empty by default). Later: set_retention per room.
 db.exec('CREATE TABLE IF NOT EXISTS hub_meta (key TEXT PRIMARY KEY, value TEXT)');
@@ -266,6 +278,9 @@ db.exec(`
 logger.info('Database initialized', { path: config.dbPath });
 
 // Prepared statements
+// Reactions delivered to a member come from humans only (an agent's reaction is read in the message's `reactions`)
+const HUMAN_ROLES_SQL = HUMAN_ROLES.map(() => '?').join(',');
+
 const stmts = {
   // Rooms
   createRoom: db.prepare(`
@@ -508,6 +523,31 @@ const stmts = {
     SELECT r.emoji, mem.name FROM reactions r LEFT JOIN members mem ON mem.id = r.member_id
     WHERE r.message_id = ? ORDER BY r.id
   `),
+  // Reactions waiting for a member: put by a human on one of the member's own messages, after its reaction cursor.
+  // A reaction removed before it was delivered is gone (the row is deleted): nothing is delivered for a removal.
+  getReactionCursor: db.prepare(`SELECT COALESCE(last_reaction_id, 0) as c FROM members WHERE id = ?`),
+  pendingReactions: db.prepare(`
+    SELECT r.id, r.message_id, r.emoji, r.created_at, mem.name AS by_name,
+           m.content AS message_content, m.reply_to AS message_reply_to, me.name AS message_author
+    FROM reactions r
+    JOIN messages m ON m.id = r.message_id AND m.deleted_at IS NULL
+    JOIN members mem ON mem.id = r.member_id
+    JOIN members me ON me.id = m.member_id
+    WHERE m.member_id = ? AND r.id > ? AND r.member_id != ? AND LOWER(mem.role) IN (${HUMAN_ROLES_SQL})
+    ORDER BY r.id LIMIT ?
+  `),
+  countPendingReactions: db.prepare(`
+    SELECT COUNT(*) AS n
+    FROM reactions r
+    JOIN messages m ON m.id = r.message_id AND m.deleted_at IS NULL
+    JOIN members mem ON mem.id = r.member_id
+    WHERE m.member_id = ? AND r.id > ? AND r.member_id != ? AND LOWER(mem.role) IN (${HUMAN_ROLES_SQL})
+  `),
+  ackReactionCursor: db.prepare(`
+    UPDATE members SET last_reaction_id = MAX(COALESCE(last_reaction_id, 0),
+      MIN(?, COALESCE((SELECT MAX(id) FROM reactions), 0)))
+    WHERE id = ?
+  `),
   searchMessages: db.prepare(`
     SELECT m.id, m.type, m.content, m.reply_to, m.created_at, m.edited_at, m.deleted_at,
            mem.name as author, mem.role as author_role
@@ -656,9 +696,28 @@ function withAttachments(messages) {
     reactionsByMsg.get(r.message_id).push(r);
   }
 
+  // A reply says whom and what it answers: the author of the quoted message and its first words, read from the message
+  // itself (not from any quote written in the text). A deleted or textless parent gives the author only.
+  const parentIds = [...new Set(messages.map(m => m.reply_to).filter(Boolean))];
+  const parents = new Map();
+  if (parentIds.length > 0) {
+    const rows = db.prepare(`
+      SELECT p.id, p.content, p.reply_to, p.deleted_at, mem.name AS author
+      FROM messages p LEFT JOIN members mem ON mem.id = p.member_id
+      WHERE p.id IN (${parentIds.map(() => '?').join(',')})
+    `).all(...parentIds);
+    for (const p of rows) parents.set(p.id, p);
+  }
+
   for (const m of messages) {
     if (byMsg.has(m.id)) m.attachments = byMsg.get(m.id);
     if (reactionsByMsg.has(m.id)) m.reactions = groupReactions(reactionsByMsg.get(m.id));
+    const parent = m.reply_to ? parents.get(m.reply_to) : null;
+    if (parent) {
+      if (parent.author) m.reply_to_author = parent.author;
+      const text = parent.deleted_at ? '' : excerpt(parent.content, { skipQuote: !!parent.reply_to });
+      if (text) m.reply_to_excerpt = text;
+    }
   }
   return messages;
 }
@@ -980,10 +1039,35 @@ export const database = {
 
   /** Toggle a reaction; returns the message's grouped reactions. */
   toggleReaction(messageId, memberId, emoji) {
-    if (stmts.addReaction.run(messageId, memberId, emoji).changes === 0) {
-      stmts.removeReaction.run(messageId, memberId, emoji);
-    }
-    return groupReactions(stmts.getReactions.all(messageId));
+    return this.toggleReactionState(messageId, memberId, emoji).reactions;
+  },
+
+  /** Toggle a reaction; returns { reactions: the message's grouped reactions, added: true when it was put (false: removed) }. */
+  toggleReactionState(messageId, memberId, emoji) {
+    const added = stmts.addReaction.run(messageId, memberId, emoji).changes > 0;
+    if (!added) stmts.removeReaction.run(messageId, memberId, emoji);
+    return { reactions: groupReactions(stmts.getReactions.all(messageId)), added };
+  },
+
+  // --- Reactions waiting for a member (cursor like last_read_id; see the migration of members.last_reaction_id) ---
+  getReactionCursor(memberId) {
+    return stmts.getReactionCursor.get(memberId)?.c || 0;
+  },
+
+  /** Advance the reaction cursor to upToId (clamped to the newest reaction). Never goes backwards. Returns the cursor. */
+  ackReactionsUpTo(memberId, upToId) {
+    stmts.ackReactionCursor.run(upToId, memberId);
+    return this.getReactionCursor(memberId);
+  },
+
+  /** Rows of the reactions waiting for the member, oldest first (raw: see formatReactions in services/messages.js). */
+  getPendingReactions(memberId, limit = 50) {
+    return stmts.pendingReactions.all(memberId, this.getReactionCursor(memberId), memberId, ...HUMAN_ROLES.map(r => r.toLowerCase()), limit)
+      .map(r => ({ ...r, excerpt: excerpt(r.message_content, { skipQuote: !!r.message_reply_to }) }));
+  },
+
+  countPendingReactions(memberId) {
+    return stmts.countPendingReactions.get(memberId, this.getReactionCursor(memberId), memberId, ...HUMAN_ROLES.map(r => r.toLowerCase())).n;
   },
 
   /** Did this member react to this message? (a reaction acknowledges it, like a reply) */

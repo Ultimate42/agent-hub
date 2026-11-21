@@ -4,6 +4,8 @@ import { logger } from '../utils/logger.js';
 import { processWakeTargets } from '../wake-targets.js';
 import { validateAttachmentIds, deleteAttachmentFiles } from './files.js';
 import { queueTranscriptions } from './transcription.js';
+import { reactionText } from '../utils/reaction-text.js';
+import { isHumanRole } from '../wake-policy.js';
 
 export const MESSAGE_TYPES = ['message', 'question', 'response', 'directive'];
 export const MEMBER_ROLES = ['agent', 'human', 'observer', 'manager', 'second'];
@@ -116,6 +118,72 @@ export function notifyWaiters(roomId, messages) {
   if (clients.size === 0) waitingClients.delete(roomId);
 }
 
+// Reactions: they are not messages, so publishMessage never carries them. A human's reaction on a member's message wakes
+// that member's waiting long-poll (MCP or REST), after a short pause so that reactions in quick succession come together.
+const reactionWakeTimers = new Map(); // `${roomId}:${memberId}` -> timer
+
+/** Wake the member's waiters in the room that have a reaction pending (each checks the database itself). */
+export function notifyReactionWaiters(roomId, memberId) {
+  const clients = waitingClients.get(roomId);
+  if (!clients) return;
+  for (const client of [...clients]) {
+    if (client.memberId !== memberId) continue;
+    try { client.tryReactions?.(); } catch (err) { logger.warn('Failed to wake a waiter for a reaction', { error: err.message }); }
+  }
+}
+
+function scheduleReactionWake(roomId, memberId) {
+  const delay = config.reactionBatchMs;
+  if (!(delay > 0)) return notifyReactionWaiters(roomId, memberId);
+  const key = `${roomId}:${memberId}`;
+  if (reactionWakeTimers.has(key)) return; // the pending wake will carry this one too
+  const timer = setTimeout(() => {
+    reactionWakeTimers.delete(key);
+    notifyReactionWaiters(roomId, memberId);
+  }, delay);
+  timer.unref?.();
+  reactionWakeTimers.set(key, timer);
+}
+
+/** The reactions waiting for the member, as delivered: { id, message_id, by, emoji, at, message_author, message_excerpt, text }. */
+export function peekReactions(member) {
+  return database.getPendingReactions(member.id, config.maxReactionsPerDelivery).map(r => {
+    const entry = {
+      id: r.id, message_id: r.message_id, by: r.by_name, emoji: r.emoji, at: r.created_at,
+      message_author: r.message_author, ...(r.excerpt ? { message_excerpt: r.excerpt } : {})
+    };
+    return { ...entry, text: reactionText(entry, config.locale) };
+  });
+}
+
+export function hasPendingReactions(member) {
+  return database.countPendingReactions(member.id) > 0;
+}
+
+/**
+ * Does this read include the reactions? Asked with `reactions` (true/false); by default only a reader of the server-side cursor
+ * that acknowledges on delivery (no since, auto_ack on): a legacy reader (explicit since, or auto_ack=false without ever
+ * acknowledging reactions) keeps exactly the answers it always had, and cannot loop on a reaction it never acknowledges.
+ */
+export function wantsReactions({ since = 0, autoAck = true, reactions } = {}) {
+  return parseBool(reactions, !since && autoAck);
+}
+
+/**
+ * Reactions to add to a delivery: {} when there is none (the response keeps its former shape), else
+ * { reactions_received, last_reaction_id, reactions_remaining }. Like the messages: auto ack moves the reaction cursor
+ * to the last one delivered; with auto_ack=false it stays until ack (up_to_reaction_id), so they come again.
+ */
+export function takeReactions(member, { autoAck = true, include = true } = {}) {
+  if (!include) return {};
+  const rows = peekReactions(member);
+  if (rows.length === 0) return {};
+  const last = rows[rows.length - 1].id;
+  if (autoAck) database.ackReactionsUpTo(member.id, last);
+  const pending = database.countPendingReactions(member.id);
+  return { reactions_received: rows, last_reaction_id: last, reactions_remaining: autoAck ? pending : Math.max(0, pending - rows.length) };
+}
+
 /**
  * Release all pending long-polls (used on shutdown).
  */
@@ -186,11 +254,20 @@ export function settleDelivery(member, messages, { since = 0, autoAck = true } =
 }
 
 /** Explicit acknowledgement. Returns { last_read_id, unread_remaining }. */
-export function ackMessages(member, upToId) {
+export function ackMessages(member, upToId, upToReactionId) {
+  const withReactions = upToReactionId !== undefined && upToReactionId !== null;
+  const reactionId = Number(upToReactionId);
+  if (withReactions && (!Number.isInteger(reactionId) || reactionId < 0)) throw new Error('up_to_reaction_id must be a non-negative integer');
+  // up_to_id may be left out when only reactions are acknowledged
   const n = Number(upToId);
-  if (!Number.isInteger(n) || n < 0) throw new Error('up_to_id must be a non-negative integer');
-  const cursor = database.ackUpTo(member.id, n);
-  return { acked: true, last_read_id: cursor, unread_remaining: database.countUnread(member.room_id, member.id, cursor) };
+  if (!(withReactions && (upToId === undefined || upToId === null)) && (!Number.isInteger(n) || n < 0)) throw new Error('up_to_id must be a non-negative integer');
+  const cursor = Number.isInteger(n) && n >= 0 ? database.ackUpTo(member.id, n) : database.getReadCursor(member.id);
+  const out = { acked: true, last_read_id: cursor, unread_remaining: database.countUnread(member.room_id, member.id, cursor) };
+  if (withReactions) {
+    out.last_reaction_id = database.ackReactionsUpTo(member.id, reactionId);
+    out.reactions_remaining = database.countPendingReactions(member.id);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -363,8 +440,11 @@ export function toggleReaction(member, messageId, emoji) {
   if (typeof emoji !== 'string' || !emoji || emoji.length > 16 || /[\s\u0000-\u001f\u007f<>]/.test(emoji)) {
     return { ok: false, status: 400, error: 'emoji must be a short string without spaces' };
   }
-  const reactions = database.toggleReaction(msg.id, member.id, emoji);
+  const { reactions, added } = database.toggleReactionState(msg.id, member.id, emoji);
   broadcastEvent(member.room_id, { type: 'reaction', message_id: msg.id, reactions });
+  // A human's reaction reaches the author of the message through its deliveries, and wakes it if it waits. Nothing for a
+  // removal, for an agent's reaction, or for a reaction on one's own message.
+  if (added && isHumanRole(member.role) && msg.member_id && msg.member_id !== member.id) scheduleReactionWake(member.room_id, msg.member_id);
   return { ok: true, message_id: msg.id, reactions };
 }
 

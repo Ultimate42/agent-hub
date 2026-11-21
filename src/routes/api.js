@@ -10,7 +10,7 @@ import {
   postMessage, addWaiter, removeWaiter, sanitizeName, MEMBER_ROLES,
   parseBool, peekUnread, settleDelivery, ackMessages,
   editMessage, deleteMessage, toggleReaction, setDirective,
-  revokeMemberSessions, revokeRoomSessions
+  revokeMemberSessions, revokeRoomSessions, takeReactions, hasPendingReactions, wantsReactions
 } from '../services/messages.js';
 import { exportMessages, exportJson, exportMarkdown } from '../services/export.js';
 import { setRoomRetention, roomRetentionDays } from '../services/retention.js';
@@ -251,6 +251,10 @@ router.post('/rooms/:token/messages', (req, res) => {
  *   mode=recent: last N messages (history view), never touches the cursor
  * Without since: returns the member's UNREAD messages (own excluded, id order, paginated);
  * if nothing is unread, returns recent history (history: true).
+ * Reactions that humans put on YOUR messages come in reactions_received [{id, message_id, by, emoji, at, message_author,
+ * message_excerpt, text}] (+ last_reaction_id, reactions_remaining): by default when you read your cursor (no since) with auto_ack
+ * on, or when asked with reactions=true (never with mode=recent). Like the messages they are acknowledged on delivery, or with
+ * auto_ack=false by POST /ack {up_to_reaction_id}.
  */
 router.get('/rooms/:token/messages', (req, res) => {
   const member = requireMember(req, res);
@@ -288,10 +292,13 @@ router.get('/rooms/:token/messages', (req, res) => {
   }
 
   const info = settleDelivery(member, history ? [] : messages, { since, autoAck });
+  // mode=recent is a plain history view: it touches no cursor, reactions included
+  const reactions = recentOnly ? {} : takeReactions(member, { autoAck, include: wantsReactions({ since, autoAck, reactions: req.query.reactions }) });
   res.json({
     messages,
     last_id: messages.length > 0 ? messages[messages.length - 1].id : (since || info.last_read_id),
     ...info,
+    ...reactions,
     history
   });
 });
@@ -403,7 +410,8 @@ router.get('/rooms/:token/messages/history', (req, res) => {
 });
 
 /**
- * POST /api/rooms/:token/ack {up_to_id} - explicit read receipt (cursor never moves backwards)
+ * POST /api/rooms/:token/ack {up_to_id, up_to_reaction_id?} - explicit read receipt (cursors never move backwards; up_to_id may be left out
+ * when only reactions are acknowledged)
  */
 router.post('/rooms/:token/ack', (req, res) => {
   const member = requireMember(req, res);
@@ -413,7 +421,7 @@ router.post('/rooms/:token/ack', (req, res) => {
     return res.status(403).json({ error: 'Access denied' });
   }
   try {
-    res.json(ackMessages(member, (req.body || {}).up_to_id));
+    res.json(ackMessages(member, (req.body || {}).up_to_id, (req.body || {}).up_to_reaction_id));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -456,20 +464,24 @@ router.get('/rooms/:token/messages/wait', (req, res) => {
   );
   database.updateMemberLastSeen(member.id);
 
+  const withReactions = wantsReactions({ since, autoAck, reactions: req.query.reactions });
+  const reactionsPending = () => withReactions && hasPendingReactions(member);
+
   const respond = (messages) => {
     const info = settleDelivery(member, messages, { since, autoAck });
     res.json({
       messages,
       last_id: messages.length > 0 ? messages[messages.length - 1].id : (since || info.last_read_id),
-      ...info
+      ...info,
+      ...takeReactions(member, { autoAck, include: withReactions })
     });
   };
 
-  // Check for existing messages first
+  // Check for existing messages (or reactions put by humans on this member's messages) first
   const existing = since
     ? database.getMessagesSince(room.id, since, config.maxMessagesPerRequest)
     : peekUnread(member, config.maxMessagesPerRequest);
-  if (existing.length > 0) {
+  if (existing.length > 0 || reactionsPending()) {
     return respond(existing);
   }
 
@@ -493,11 +505,21 @@ router.get('/rooms/:token/messages/wait', (req, res) => {
     client.tryDeliver = (force) => {
       if (res.headersSent) { removeWaiter(room.id, client); return true; }
       const msgs = peekUnread(member, config.maxMessagesPerRequest);
-      if (msgs.length === 0 && !force) return false;
+      if (msgs.length === 0 && !force && !reactionsPending()) return false;
       clearTimeout(client.timeout);
       removeWaiter(room.id, client);
       respond(msgs);
       return true;
+    };
+    client.tryReactions = () => { client.tryDeliver(false); };
+  } else {
+    // since mode: the published messages answer it (see notifyWaiters); a reaction answers it with no message
+    client.tryReactions = () => {
+      if (res.headersSent) { removeWaiter(room.id, client); return; }
+      if (!reactionsPending()) return;
+      clearTimeout(client.timeout);
+      removeWaiter(room.id, client);
+      respond([]);
     };
   }
 

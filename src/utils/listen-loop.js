@@ -30,6 +30,14 @@ export const MORE_UNREAD_NOTICE =
   'Il reste des messages non lus : traite ceux-ci puis rappelle wait_for_messages tout de suite. ' +
   'More unread messages remain: handle these, then call wait_for_messages again right away.';
 
+export const REACTIONS_NOTICE =
+  'Réactions : pas des messages, aucune réponse due. Rappelle wait_for_messages. / ' +
+  'Reactions: not messages, no reply owed. Call wait_for_messages again.';
+
+export const REACTIONS_ACK_NOTICE =
+  'Réactions : ack_messages(up_to_id=last_id, up_to_reaction_id=last_reaction_id). ' +
+  'Reactions: ack_messages(up_to_id=last_id, up_to_reaction_id=last_reaction_id).';
+
 export const MANUAL_ACK_NOTICE =
   'Mode ack manuel : après traitement, appelle ack_messages(up_to_id=last_id) ; sinon ces messages seront re-livrés. ' +
   'Manual ack mode: after processing, call ack_messages(up_to_id=last_id); otherwise these messages are delivered again.';
