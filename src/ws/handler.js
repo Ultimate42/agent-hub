@@ -28,12 +28,14 @@ function closeRoomClients(roomId, predicate, code, reason) {
 /**
  * Set up WebSocket server on existing HTTP server
  */
-export function setupWebSocket(server) {
+export function setupWebSocket() {
+  // noServer: the hub has one `upgrade` listener that routes by path (src/ws/upgrade.js); a server attached with
+  // {server, path} would answer 400 to the upgrades of every other endpoint
   const wss = new WebSocketServer({
-    server,
-    path: '/ws',
+    noServer: true,
     maxPayload: config.maxMessageSize + 4096 // reject oversized frames before parsing
   });
+  wss.handleRoomUpgrade = (req, socket, head) => wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
 
   // Make REST / MCP / watchdog messages reach WebSocket clients too
   setWsBroadcaster((roomId, message) => broadcastToRoom(roomId, message));

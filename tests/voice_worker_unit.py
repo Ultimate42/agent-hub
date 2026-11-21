@@ -1,0 +1,220 @@
+"""Unit tests of the voice worker (voice-worker/): signed releases, versions that never go back, the update itself,
+settings, the signing tool. No engine, no hub: a small local HTTP server stands for the hub's release routes.
+
+    python3 tests/voice_worker_unit.py
+"""
+
+import base64
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WORKER_DIR = os.path.join(os.path.dirname(HERE), "voice-worker")
+sys.path.insert(0, WORKER_DIR)
+
+import ed25519  # noqa: E402
+import voice_worker  # noqa: E402
+
+SECRET = bytes(range(32))
+PUBLIC = base64.b64encode(ed25519.public_key(SECRET)).decode()
+OTHER_SECRET = bytes(range(1, 33))
+
+
+def signed(version: int, files: list, secret: bytes = SECRET) -> dict:
+    text = json.dumps({"version": version, "files": files}, sort_keys=True, separators=(",", ":"))
+    return {"release": text, "signature": base64.b64encode(ed25519.sign(secret, text.encode())).decode()}
+
+
+def entry(name: str, data: bytes) -> dict:
+    return {"name": name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+
+
+class Ed25519Tests(unittest.TestCase):
+    def test_rfc8032_vector_and_tampering(self):
+        sk = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        self.assertEqual(ed25519.public_key(sk).hex(), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        sig = ed25519.sign(sk, b"")
+        self.assertTrue(sig.hex().startswith("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"))
+        self.assertTrue(ed25519.verify(ed25519.public_key(sk), b"", sig))
+        self.assertFalse(ed25519.verify(ed25519.public_key(sk), b"x", sig))
+        self.assertFalse(ed25519.verify(ed25519.public_key(sk), b"", sig[:-1] + bytes([sig[-1] ^ 1])))
+        self.assertFalse(ed25519.verify(b"short", b"", sig))
+
+
+class ReleaseTests(unittest.TestCase):
+    files = [entry("voice_worker.py", b"x")]
+
+    def test_a_newer_signed_release_is_accepted(self):
+        self.assertEqual(voice_worker.verify_release(signed(3, self.files), PUBLIC, 2)["version"], 3)
+
+    def test_wrong_signature_is_refused(self):
+        self.assertIsNone(voice_worker.verify_release(signed(3, self.files, OTHER_SECRET), PUBLIC, 2))
+        r = signed(3, self.files)
+        r["release"] = r["release"].replace('"version":3', '"version":9')   # tampered after signing
+        self.assertIsNone(voice_worker.verify_release(r, PUBLIC, 2))
+        self.assertIsNone(voice_worker.verify_release({"release": "{}", "signature": "!!"}, PUBLIC, 0))
+
+    def test_a_version_never_goes_back(self):
+        self.assertIsNone(voice_worker.verify_release(signed(2, self.files), PUBLIC, 2))
+        self.assertIsNone(voice_worker.verify_release(signed(1, self.files), PUBLIC, 2))
+
+    def test_signed_but_unsafe_names_are_refused(self):
+        for bad in ("../x.py", "voice-worker.json", ".hidden", "a/b.py", "release.json"):
+            files = [entry("voice_worker.py", b"x"), entry(bad, b"y")]
+            self.assertIsNone(voice_worker.verify_release(signed(5, files), PUBLIC, 0), bad)
+        self.assertIsNone(voice_worker.verify_release(signed(5, [entry("other.py", b"x")]), PUBLIC, 0))
+
+
+class FakeHub(http.server.ThreadingHTTPServer):
+    pass
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        hub = self.server
+        if self.headers.get("Authorization") != f"Bearer {hub.token}":
+            self.send_response(401)
+            self.end_headers()
+            return
+        if self.path == "/api/machines/worker/release":
+            body = json.dumps(hub.published).encode()
+        elif self.path.startswith("/api/machines/worker/files/"):
+            body = hub.files.get(self.path.rsplit("/", 1)[1])
+        else:
+            body = None
+        if body is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class UpdateTests(unittest.TestCase):
+    def setUp(self):
+        self.install = tempfile.mkdtemp(prefix="voice-worker-install-")
+        self.addCleanup(shutil.rmtree, self.install, True)
+        for n in ("voice_worker.py", "phonon_render.py", "ed25519.py"):
+            shutil.copy(os.path.join(WORKER_DIR, n), self.install)
+        with open(os.path.join(self.install, "release.json"), "w") as f:
+            json.dump({"version": 2, "files": []}, f)
+        self.hub = FakeHub(("127.0.0.1", 0), Handler)
+        self.hub.token = "machine-token-" + "x" * 20
+        threading.Thread(target=self.hub.serve_forever, daemon=True).start()
+        self.addCleanup(self.hub.server_close)
+        self.addCleanup(self.hub.shutdown)
+        self.config = os.path.join(self.install, "voice-worker.json")
+        with open(self.config, "w") as f:
+            json.dump({"hub_url": f"ws://127.0.0.1:{self.hub.server_address[1]}/machines/ws", "token": self.hub.token,
+                       "model_dir": self.install, "voices_dir": self.install, "release_public_key": PUBLIC}, f)
+
+    def run_check(self) -> subprocess.CompletedProcess:
+        """Updater.check() of the INSTALLED copy (its HERE is the install folder), in a child process."""
+        code = ("import json, sys, threading; sys.path.insert(0, sys.argv[1]); import voice_worker as v;"
+                "cfg = v.load_config(sys.argv[2]); cfg['_path'] = sys.argv[2];"
+                "w = type('W', (), {'pending_update': None})();"
+                "u = v.Updater(cfg, w, threading.Event()); staged = u.check();"
+                "print(json.dumps({'staged': staged, 'installed': staged and u.install(staged), 'version': v.installed_version()}))")
+        return subprocess.run([sys.executable, "-c", code, self.install, self.config], capture_output=True, text=True, timeout=120)
+
+    def publish(self, version, secret=SECRET, tamper=False):
+        new = open(os.path.join(WORKER_DIR, "voice_worker.py"), "rb").read() + f"\n# release {version}\n".encode()
+        files = {"voice_worker.py": new,
+                 "phonon_render.py": open(os.path.join(WORKER_DIR, "phonon_render.py"), "rb").read(),
+                 "ed25519.py": open(os.path.join(WORKER_DIR, "ed25519.py"), "rb").read()}
+        self.hub.published = signed(version, [entry(n, d) for n, d in files.items()], secret)
+        self.hub.files = {**files, **({"voice_worker.py": new + b"# changed on the way\n"} if tamper else {})}
+        return new
+
+    def result(self):
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_a_good_release_is_installed(self):
+        new = self.publish(3)
+        out = self.result()
+        self.assertTrue(out["installed"])
+        self.assertEqual(open(os.path.join(self.install, "voice_worker.py"), "rb").read(), new)
+        with open(os.path.join(self.install, "release.json")) as f:
+            self.assertEqual(json.load(f)["version"], 3)
+        self.assertTrue(os.path.exists(self.config))   # the settings are never part of a release
+
+    def test_a_release_signed_by_another_key_is_refused(self):
+        self.publish(3, secret=OTHER_SECRET)
+        self.assertIsNone(self.result()["staged"])
+        self.assertNotIn(b"# release 3", open(os.path.join(self.install, "voice_worker.py"), "rb").read())
+
+    def test_an_older_or_same_version_is_refused(self):
+        for v in (1, 2):
+            self.publish(v)
+            self.assertIsNone(self.result()["staged"])
+
+    def test_a_file_changed_on_the_way_is_refused(self):
+        self.publish(3, tamper=True)
+        self.assertIsNone(self.result()["staged"])
+        self.assertFalse(os.path.exists(os.path.join(self.install, "update", "3")))
+
+    def test_a_release_that_fails_its_self_check_is_refused(self):
+        broken = b"raise SystemExit(3)\n"
+        self.hub.files = {"voice_worker.py": broken}
+        self.hub.published = signed(3, [entry("voice_worker.py", broken)])
+        self.assertIsNone(self.result()["staged"])
+
+
+class SettingsTests(unittest.TestCase):
+    def test_bom_and_missing_fields(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p = os.path.join(d, "c.json")
+        with open(p, "w", encoding="utf-8-sig") as f:
+            json.dump({"hub_url": "wss://hub.example.com/machines/ws", "token": "t" * 30, "model_dir": "m", "voices_dir": "v"}, f)
+        cfg = voice_worker.load_config(p)
+        self.assertEqual(cfg["threads"], 2)
+        self.assertEqual(voice_worker.http_base(cfg["hub_url"]), "https://hub.example.com")
+        with open(p, "w") as f:
+            json.dump({"hub_url": "https://x"}, f)
+        with self.assertRaises(ValueError):
+            voice_worker.load_config(p)
+
+    def test_fingerprint(self):
+        self.assertEqual(voice_worker.token_fingerprint("abc"), "sha256:" + hashlib.sha256(b"abc").hexdigest())
+
+
+class ReleaseToolTests(unittest.TestCase):
+    def test_keygen_publish_and_no_going_back(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        key, out = os.path.join(d, "keys", "release.key"), os.path.join(d, "out")
+        tool = [sys.executable, os.path.join(WORKER_DIR, "release.py")]
+        pub = subprocess.run(tool + ["keygen", "--private", key], capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(oct(os.stat(key).st_mode & 0o777), "0o600")
+        self.assertNotEqual(subprocess.run(tool + ["keygen", "--private", key], capture_output=True).returncode, 0)
+        subprocess.run(tool + ["publish", "--private", key, "--out", out], capture_output=True, check=True)
+        published = {"release": open(os.path.join(out, "release.json")).read(),
+                     "signature": open(os.path.join(out, "release.json.sig")).read().strip()}
+        release = voice_worker.verify_release(published, pub, 0)
+        self.assertEqual(release["version"], 1)
+        self.assertEqual(sorted(f["name"] for f in release["files"]), ["ed25519.py", "phonon_render.py", "voice_worker.py"])
+        r = subprocess.run(tool + ["publish", "--private", key, "--out", out, "--version", "1"], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("never goes back", r.stderr)
+        subprocess.run(tool + ["publish", "--private", key, "--out", out], capture_output=True, check=True)
+        self.assertEqual(json.load(open(os.path.join(out, "release.json")))["version"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -55,6 +55,9 @@ HUB_LOCALE=fr-FR                        # locale of those times (the watchdog al
 HUB_WATCHDOG_IGNORE=Alice               # members never alerted about (comma-separated, case-insensitive)
 HUB_TRANSCRIBE_WORKER_MEMBERS="Claude-Helper@12:dev-box"  # Member@roomId:worker - that member (in that room) may use its own member token as that worker
 HUB_TRANSCRIBE_TOKEN=change-me        # enables voice transcription by an external worker (see below)
+HUB_MACHINES_FILE=/srv/hub/machines.json   # machines lending their processor to a service (voice-worker/README.md); read again when it changes
+HUB_MACHINE_SERVICE_TOKEN=change-me        # the service's token on /machines/service (clear or sha256:<64 hex>)
+HUB_VOICE_WORKER_DIR=/srv/hub/voice-worker # the signed release of voice-worker/ served to machines (release.py publish)
 ```
 
 ## Main Endpoints
@@ -83,6 +86,9 @@ HUB_TRANSCRIBE_TOKEN=change-me        # enables voice transcription by an extern
 
 ### WebSocket
 - `ws://localhost:4030/ws?token=MEMBER_TOKEN` - Real-time communication
+- `ws://localhost:4030/machines/ws` (header `Authorization: Bearer MACHINE_TOKEN`) and `/machines/service` - machines that
+  compute for a service, relayed to it; presence `GET /api/machines`. See [voice-worker/README.md](voice-worker/README.md).
+  Every WebSocket endpoint goes through one `upgrade` listener routed by path (`src/ws/upgrade.js`).
 
 ### MCP
 - `POST /mcp` - MCP Streamable HTTP endpoint
@@ -273,6 +279,8 @@ what); the read cursor is per member and visible only as `unread_count` in the m
 ```bash
 npm test
 ```
+
+The voice worker's own tests (no engine, no hub): `python3 tests/voice_worker_unit.py`.
 
 Runs the integration test suite (room creation, messages, WebSocket, MCP) and the tests of the shared chat modules
 (`vendor/central-chat/tests`). The browser tests of the room page (`tests/room-chat-ui.test.js`) need Playwright and are skipped

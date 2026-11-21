@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+"""Voice worker: lends a machine's processor to a voice service (Phonon, through ptts), over one outgoing WebSocket.
+
+    python voice_worker.py supervise   what the machine starts at logon: runs `run`, starts it again after an update
+                                       (exit 75) or a crash (with a growing delay), ends on the STOP file
+    python voice_worker.py run         the worker itself
+    python voice_worker.py stop        asks both to end (a computation already started is finished first)
+    python voice_worker.py fingerprint prints sha256:<hex> of the token in the settings (to give to the hub's admin)
+    python voice_worker.py --self-check  imports and settings only (used on a downloaded release before installing it)
+
+The connection to the hub (`hub_url`, e.g. wss://hub.example.com/machines/ws) carries `Authorization: Bearer <token>`.
+It is the machine's presence: connected = on and available. Orders (JSON): speak {id, texts, voice, rate}, cancel {id},
+warm, ping {n}, hb {at}, hello_again. Answers: hello / state (rendering, loaded, self-test), binary audio frames
+[1 byte n][n bytes id][16-bit PCM at 24 kHz], done {id, ...}, error {id, kind}, pong {n}, hb {at}.
+
+What it never does: write a text it was given anywhere (logs carry ids, counts and error kinds only), keep anything on
+disk but its log, accept a release whose signature does not verify with the public key of its settings, or install a
+release whose version is not higher than the installed one. Settings: voice-worker.json next to this file (example in
+voice-worker.config.example.json), or --config. VOICE_WORKER_TOKEN in the environment overrides the token (tests).
+Dependencies: Python 3.12+, ptts 0.7.1 (with numpy), websockets 15 (pure Python).
+"""
+
+import argparse
+import gc
+import hashlib
+import json
+import logging
+import logging.handlers
+import os
+import random
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import ed25519  # noqa: E402
+import phonon_render  # noqa: E402
+
+EXIT_UPDATED = 75
+SELFTEST_TEXT = "Bonjour, ceci est un court essai de la voix, pour vérifier que le rendu reste correct."
+DEFAULTS = {
+    "hub_url": None, "token": None, "model_dir": None, "voices_dir": None,
+    "quant": "q8_0", "lang": "fr", "rewrites": "all",
+    "threads": 2, "priority": "idle",          # idle | below_normal | normal
+    "idle_unload_s": 600, "update_check_s": 3600,
+    "release_public_key": None,                # base64 of the 32-byte Ed25519 public key of the publishing server
+    "log_dir": None,                           # default: <install>/logs
+    "selftest_voice": None,                    # default: the first voice file of voices_dir
+    "per_char_bounds": [0.03, 0.10],           # seconds of audio per character accepted by the self-test
+}
+log = logging.getLogger("voice-worker")
+
+
+# --- settings, logs, priority ---------------------------------------------------------------------------------------
+
+def config_path(arg: str | None) -> str:
+    return arg or os.environ.get("VOICE_WORKER_CONFIG") or os.path.join(HERE, "voice-worker.json")
+
+
+def load_config(path: str) -> dict:
+    with open(path, encoding="utf-8-sig") as f:  # a byte order mark (Windows editors) is accepted
+        cfg = {**DEFAULTS, **json.load(f)}
+    if os.environ.get("VOICE_WORKER_TOKEN"):
+        cfg["token"] = os.environ["VOICE_WORKER_TOKEN"]
+    missing = [k for k in ("hub_url", "token", "model_dir", "voices_dir") if not cfg.get(k)]
+    if missing:
+        raise ValueError(f"settings: missing {', '.join(missing)}")
+    if not str(cfg["hub_url"]).startswith(("ws://", "wss://")):
+        raise ValueError("settings: hub_url must start with ws:// or wss://")
+    cfg["log_dir"] = cfg["log_dir"] or os.path.join(HERE, "logs")
+    return cfg
+
+
+def setup_logs(cfg: dict, name: str):
+    os.makedirs(cfg["log_dir"], exist_ok=True)
+    handler = logging.handlers.RotatingFileHandler(os.path.join(cfg["log_dir"], f"{name}.log"), maxBytes=1 << 20,
+                                                   backupCount=3, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.addHandler(handler)
+    if sys.stderr is not None:  # None under pythonw.exe
+        root.addHandler(logging.StreamHandler(sys.stderr))
+    logging.getLogger("websockets").setLevel(logging.WARNING)
+
+
+def lower_priority(level: str):
+    """The whole process (and the ptts threads it starts afterwards) below the machine's own work."""
+    if level == "normal":
+        return
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            klass = {"idle": 0x40, "below_normal": 0x4000}[level]
+            ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), klass)
+        else:
+            target, current = {"idle": 19, "below_normal": 10}[level], os.nice(0)
+            if current < target:
+                os.nice(target - current)
+    except Exception as e:
+        log.warning("priority not lowered (%s)", type(e).__name__)
+
+
+def installed_version() -> int:
+    try:
+        with open(os.path.join(HERE, "release.json"), encoding="utf-8") as f:
+            return int(json.load(f)["version"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+
+
+def stop_file() -> str:
+    return os.path.join(HERE, "STOP")
+
+
+def http_base(hub_url: str) -> str:
+    base = hub_url.split("/", 3)
+    return ("https://" if hub_url.startswith("wss://") else "http://") + base[2]
+
+
+def token_fingerprint(token: str) -> str:
+    return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+# --- the engine -----------------------------------------------------------------------------------------------------
+
+class Engine:
+    """ptts loaded on demand (warm or first job), dropped after `idle_unload_s` without work. A self-test runs after
+    each load: audio length per character within bounds, sound not empty, not saturated (the sound itself differs from
+    one call to the next on some machines, so it is not compared sample by sample)."""
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.tts = None
+        self.selftest = None
+        self.lock = threading.Lock()
+        self.voices = self._voices()
+
+    def _voices(self) -> dict:
+        folder = os.path.join(self.cfg["voices_dir"], "voices")
+        try:
+            names = sorted(n for n in os.listdir(folder) if n.endswith(".safetensors"))
+        except OSError:
+            return {}
+        return {n[:-len(".safetensors")]: phonon_render.file_sha256(os.path.join(folder, n)) for n in names}
+
+    def rendering(self) -> dict:
+        c = self.cfg
+        return {**phonon_render.rendering(c["model_dir"], c["voices_dir"], c["quant"], c["lang"], c["rewrites"]),
+                "voices": self.voices}
+
+    @property
+    def loaded(self) -> bool:
+        return self.tts is not None
+
+    def load(self):
+        with self.lock:
+            if self.tts is not None:
+                return
+            c = self.cfg
+            t0 = time.monotonic()
+            self.tts = phonon_render.open_tts(c["model_dir"], c["voices_dir"], c["quant"], c["lang"], c["rewrites"],
+                                              int(c["threads"]))
+            log.info("model loaded in %.1f s", time.monotonic() - t0)
+            self.selftest = self._selftest()
+            log.info("self-test %s", json.dumps(self.selftest))
+
+    def unload(self):
+        with self.lock:
+            self.tts = None
+            gc.collect()
+        log.info("model unloaded (idle)")
+
+    def _selftest(self) -> dict:
+        import numpy as np
+
+        voice = self.cfg["selftest_voice"] or next(iter(self.voices), None)
+        if not voice:
+            return {"ok": False, "why": "no voice"}
+        t0 = time.monotonic()
+        first, n, peak, clipped = None, 0, 0.0, 0
+        try:
+            with phonon_render.stream(self.tts, SELFTEST_TEXT, voice) as s:
+                for chunk in s:
+                    if first is None:
+                        first = time.monotonic() - t0
+                    a = np.abs(np.asarray(chunk, dtype=np.float32))
+                    n += len(a)
+                    if len(a):
+                        peak = max(peak, float(a.max()))
+                        clipped += int((a >= 0.999).sum())
+        except Exception as e:
+            return {"ok": False, "why": type(e).__name__}
+        compute = time.monotonic() - t0
+        audio_s = n / self.tts.sample_rate
+        per_char = audio_s / len(SELFTEST_TEXT)
+        lo, hi = self.cfg["per_char_bounds"]
+        ok = n > 0 and lo <= per_char <= hi and peak > 0.01 and clipped / max(n, 1) < 0.01
+        return {"ok": ok, "s_per_char": round(per_char, 4), "peak": round(peak, 3), "clipped": clipped,
+                "first_ms": round((first or 0) * 1000), "compute_per_audio_s": round(compute / audio_s, 3) if audio_s else None}
+
+
+# --- the connection -------------------------------------------------------------------------------------------------
+
+class Gone(Exception):
+    """The connection to the hub is closed."""
+
+
+class Worker:
+    def __init__(self, cfg: dict, stop: threading.Event):
+        self.cfg, self.stop = cfg, stop
+        self.engine = Engine(cfg)
+        self.ws = None
+        self.send_lock = threading.Lock()
+        self.job = None              # {"id", "cancel": Event, "thread"}
+        self.loading = None          # thread loading the model
+        self.last_work = time.monotonic()
+        self.pending_update = None   # folder of a verified release, installed once idle
+        self.version = installed_version()
+        self.rendering = self.engine.rendering()
+
+    # sending (from the main thread and the job thread)
+    def send_json(self, obj: dict):
+        self._send(json.dumps(obj))
+
+    def _send(self, data):
+        ws = self.ws
+        if ws is None:
+            raise Gone()
+        try:
+            with self.send_lock:
+                ws.send(data)
+        except Exception as e:
+            raise Gone() from e
+
+    def state(self) -> dict:
+        return {"loaded": self.engine.loaded, "selftest": self.engine.selftest, "busy": self.job is not None,
+                "stopping": self.stop.is_set()}
+
+    def hello(self):
+        self.send_json({"t": "hello", "version": self.version, "rendering": self.rendering,
+                        "threads": int(self.cfg["threads"]), "priority": self.cfg["priority"], "platform": sys.platform,
+                        "python": "%d.%d" % sys.version_info[:2], **self.state()})
+
+    def send_state(self):
+        try:
+            self.send_json({"t": "state", **self.state()})
+        except Gone:
+            pass
+
+    # the session
+    def session(self, ws):
+        self.ws = ws
+        self.hello()
+        next_unload_check = time.monotonic()
+        try:
+            told_stopping = False
+            while True:
+                if self.stop.is_set() and not told_stopping:
+                    told_stopping = True
+                    self.send_state()  # the service stops choosing this machine; a job under way is finished
+                if self.stop.is_set() and self.job is None:
+                    return
+                if self.pending_update and self.job is None:
+                    return
+                try:
+                    raw = ws.recv(timeout=1.0)
+                except TimeoutError:
+                    raw = None
+                if raw is not None and not isinstance(raw, bytes):
+                    try:
+                        self.handle(json.loads(raw))
+                    except (ValueError, TypeError):
+                        log.warning("unreadable order ignored")
+                now = time.monotonic()
+                if now >= next_unload_check:
+                    next_unload_check = now + 5
+                    if (self.engine.loaded and self.job is None and self.loading is None
+                            and now - self.last_work > float(self.cfg["idle_unload_s"])):
+                        self.engine.unload()
+                        self.send_state()
+        finally:
+            self.ws = None
+            job = self.job
+            if job:  # the connection is gone: nobody can receive what is left
+                job["cancel"].set()
+
+    def handle(self, msg: dict):
+        t = msg.get("t")
+        if t == "speak":
+            self.speak(msg)
+        elif t == "cancel":
+            job = self.job
+            if job and job["id"] == msg.get("id"):
+                job["cancel"].set()
+                log.info("job %s cancelled", job["id"])
+        elif t == "warm":
+            self.warm()
+        elif t == "ping":
+            self.send_json({"t": "pong", "n": msg.get("n")})
+        elif t == "hb":
+            self.send_json({"t": "hb", "at": msg.get("at")})
+        elif t == "hello_again":
+            self.hello()
+
+    def warm(self):
+        self.last_work = time.monotonic()
+        if self.engine.loaded or self.loading is not None or self.stop.is_set():
+            return
+
+        def load():
+            try:
+                self.engine.load()
+            except Exception as e:
+                log.warning("model load failed (%s)", type(e).__name__)
+            finally:
+                self.loading = None
+            self.send_state()
+
+        self.loading = threading.Thread(target=load, daemon=True, name="load")
+        self.loading.start()
+
+    def speak(self, msg: dict):
+        job_id = str(msg.get("id") or "")[:64]
+        refuse = None
+        if not job_id or not isinstance(msg.get("texts"), list) or not msg["texts"]:
+            refuse = "bad_order"
+        elif self.stop.is_set() or self.pending_update:
+            refuse = "stopping"
+        elif self.job is not None:
+            refuse = "busy"
+        elif msg.get("voice") not in self.engine.voices:
+            refuse = "unknown_voice"
+        elif int(msg.get("rate") or 24000) != 24000:
+            refuse = "bad_rate"
+        if refuse:
+            log.info("job %s refused (%s)", job_id or "?", refuse)
+            self.send_json({"t": "error", "id": job_id, "kind": refuse, "refused": True})
+            return
+        job = {"id": job_id, "cancel": threading.Event()}
+        job["thread"] = threading.Thread(target=self.run_job, args=(job, msg["texts"], msg["voice"]), daemon=True,
+                                         name="job")
+        self.job = job
+        self.last_work = time.monotonic()
+        job["thread"].start()
+
+    def run_job(self, job: dict, texts: list, voice: str):
+        prefix = bytes([len(job["id"])]) + job["id"].encode("latin-1")
+        t0 = time.monotonic()
+        first, samples, outcome = None, 0, "done"
+        chars = sum(len(t) for t in texts)
+        try:
+            if not self.engine.loaded:
+                if self.loading is not None:
+                    self.loading.join()
+                self.engine.load()
+            for text in texts:
+                with phonon_render.stream(self.engine.tts, text, voice) as s:
+                    for chunk in s:
+                        if job["cancel"].is_set():
+                            break
+                        pcm = phonon_render.pcm16(chunk)
+                        if first is None:
+                            first = time.monotonic() - t0
+                        samples += len(pcm) // 2
+                        self._send(prefix + pcm)
+                if job["cancel"].is_set():
+                    outcome = "cancelled"
+                    break
+            compute = time.monotonic() - t0
+            if outcome == "done":
+                audio_s = samples / 24000
+                self.send_json({"t": "done", "id": job["id"], "audio_s": round(audio_s, 3), "compute_s": round(compute, 3),
+                                "first_ms": round((first or 0) * 1000)})
+            log.info("job %s %s: %d characters, %.1f s of audio, %.2f s of computation, first chunk %d ms", job["id"],
+                     outcome, chars, samples / 24000, compute, round((first or 0) * 1000))
+        except Gone:
+            log.info("job %s stopped: connection lost", job["id"])
+        except Exception as e:  # the engine's message may quote the text: only its kind is kept
+            nothing = "nothing to synthesize" in str(e)
+            log.warning("job %s failed (%s%s)", job["id"], type(e).__name__, ", nothing to say" if nothing else "")
+            try:
+                self.send_json({"t": "error", "id": job["id"], "kind": type(e).__name__, "nothing": nothing})
+            except Gone:
+                pass
+        finally:
+            self.last_work = time.monotonic()
+            self.job = None
+            self.send_state()
+
+
+def serve(cfg: dict, stop: threading.Event) -> int:
+    """Connect, serve, reconnect; returns EXIT_UPDATED after installing a release, 0 when asked to stop."""
+    from websockets.exceptions import InvalidStatus
+    from websockets.sync.client import connect
+
+    worker = Worker(cfg, stop)
+    updater = Updater(cfg, worker, stop)
+    updater.start()
+    log.info("worker %s started (rendering: ptts %s, %d voices, %d threads, priority %s)", worker.version,
+             worker.rendering.get("ptts"), len(worker.engine.voices), int(cfg["threads"]), cfg["priority"])
+    delay = 2.0
+    while not stop.is_set():
+        if worker.pending_update:
+            break
+        began = time.monotonic()
+        try:
+            with connect(cfg["hub_url"], additional_headers={"Authorization": f"Bearer {cfg['token']}"},
+                         open_timeout=15, max_size=1 << 20, ping_interval=20, ping_timeout=20, compression=None,
+                         user_agent_header="voice-worker") as ws:
+                log.info("connected to the hub")
+                delay = 2.0
+                worker.session(ws)
+        except InvalidStatus as e:
+            status = e.response.status_code
+            log.warning("hub refused the connection (HTTP %s%s)", status,
+                        ": token unknown or revoked" if status in (401, 403) else "")
+            delay = 300.0 if status in (401, 403) else delay
+        except Exception as e:
+            log.info("connection to the hub lost or impossible (%s)", type(e).__name__)
+        if stop.is_set() or worker.pending_update:
+            break
+        if time.monotonic() - began > 60:
+            delay = 2.0
+        wait = min(delay, 300.0) * (0.8 + 0.4 * random.random())
+        stop.wait(wait)
+        delay = min(delay * 2, 300.0)
+    job = worker.job
+    if job:  # a computation already started is finished (its connection is gone: nothing more to do)
+        job["thread"].join()
+    if worker.pending_update and not stop.is_set():
+        if updater.install(worker.pending_update):
+            return EXIT_UPDATED
+    log.info("worker stopped")
+    return 0
+
+
+# --- updates --------------------------------------------------------------------------------------------------------
+
+class Updater(threading.Thread):
+    """At start, then every `update_check_s`: the release published by the hub. Installed only when its Ed25519
+    signature verifies with the public key of the settings and its version is higher than the installed one; every
+    file is checked against its sha256, and the new program must pass --self-check before it replaces this one."""
+
+    NAME_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+
+    def __init__(self, cfg: dict, worker: Worker, stop: threading.Event):
+        super().__init__(daemon=True, name="updater")
+        self.cfg, self.worker, self.stop = cfg, worker, stop
+
+    def run(self):
+        if not self.cfg.get("release_public_key"):
+            log.info("updates off: no release_public_key in the settings")
+            return
+        self.stop.wait(5)
+        while not self.stop.is_set() and not self.worker.pending_update:
+            try:
+                staged = self.check()
+                if staged:
+                    self.worker.pending_update = staged
+                    return
+            except Exception as e:
+                log.warning("update check failed (%s)", type(e).__name__)
+            self.stop.wait(float(self.cfg["update_check_s"]))
+
+    def _get(self, path: str) -> bytes:
+        req = urllib.request.Request(http_base(self.cfg["hub_url"]) + path,
+                                     headers={"Authorization": f"Bearer {self.cfg['token']}", "User-Agent": "voice-worker"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.read()
+
+    def check(self) -> str | None:
+        try:
+            published = json.loads(self._get("/api/machines/worker/release"))
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None
+            raise
+        release = verify_release(published, self.cfg["release_public_key"], installed_version())
+        if release is None:
+            return None
+        staging = os.path.join(HERE, "update", str(release["version"]))
+        shutil.rmtree(staging, ignore_errors=True)
+        os.makedirs(staging)
+        for f in release["files"]:
+            data = self._get("/api/machines/worker/files/" + f["name"])
+            if hashlib.sha256(data).hexdigest() != f["sha256"] or len(data) != f["size"]:
+                log.warning("update %s refused: %s differs from the signed release", release["version"], f["name"])
+                shutil.rmtree(staging, ignore_errors=True)
+                return None
+            with open(os.path.join(staging, f["name"]), "wb") as out:
+                out.write(data)
+        with open(os.path.join(staging, "release.json"), "w", encoding="utf-8") as out:
+            out.write(published["release"])
+        check = subprocess.run([sys.executable, os.path.join(staging, "voice_worker.py"), "--self-check",
+                                "--config", self.cfg["_path"]], cwd=staging, capture_output=True, timeout=120)
+        if check.returncode != 0:
+            log.warning("update %s refused: its self-check failed (exit %s)", release["version"], check.returncode)
+            shutil.rmtree(staging, ignore_errors=True)
+            return None
+        log.info("update %s verified, installed once idle", release["version"])
+        return staging
+
+    def install(self, staging: str) -> bool:
+        """Copy the staged files over the installed ones (the settings file is never part of a release)."""
+        try:
+            for name in os.listdir(staging):
+                os.replace(os.path.join(staging, name), os.path.join(HERE, name))
+            shutil.rmtree(staging, ignore_errors=True)
+            log.info("update installed: version %s", installed_version())
+            return True
+        except OSError as e:
+            log.warning("update not installed (%s)", type(e).__name__)
+            return False
+
+
+def verify_release(published: dict, public_key_b64: str, current: int) -> dict | None:
+    """The release (dict) if its signature verifies and its version is higher than `current`, else None (logged)."""
+    import base64
+
+    try:
+        text = published["release"]
+        signature = base64.b64decode(published["signature"], validate=True)
+        key = base64.b64decode(public_key_b64, validate=True)
+    except (KeyError, TypeError, ValueError):
+        log.warning("release refused: malformed")
+        return None
+    if not isinstance(text, str) or not ed25519.verify(key, text.encode("utf-8"), signature):
+        log.warning("release refused: the signature does not verify")
+        return None
+    try:
+        release = json.loads(text)
+        version = int(release["version"])
+        files = release["files"]
+        assert isinstance(files, list) and files
+        for f in files:
+            assert set(f["name"]) <= Updater.NAME_CHARS and not f["name"].startswith(".")
+            assert f["name"] not in ("voice-worker.json", "release.json", "STOP") and isinstance(f["size"], int)
+            assert len(f["sha256"]) == 64
+        assert any(f["name"] == "voice_worker.py" for f in files)
+    except (ValueError, KeyError, TypeError, AssertionError):
+        log.warning("release refused: signed but malformed")
+        return None
+    if version <= current:
+        if version < current:
+            log.warning("release %s refused: older than the installed %s", version, current)
+        return None
+    return release
+
+
+# --- commands -------------------------------------------------------------------------------------------------------
+
+def watch_stop(stop: threading.Event):
+    def loop():
+        while not stop.is_set():
+            if os.path.exists(stop_file()):
+                log.info("STOP file: finishing")
+                stop.set()
+            stop.wait(1.0)
+
+    threading.Thread(target=loop, daemon=True, name="stop-file").start()
+    for sig in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGBREAK", None)):
+        if sig is not None:
+            try:
+                signal.signal(sig, lambda *_: stop.set())
+            except (ValueError, OSError):
+                pass
+
+
+def run(cfg: dict) -> int:
+    setup_logs(cfg, "voice-worker")
+    lower_priority(cfg["priority"])
+    stop = threading.Event()
+    watch_stop(stop)
+    try:
+        return serve(cfg, stop)
+    except Exception:
+        log.exception("worker failed")
+        return 1
+
+
+def _single_instance(path: str):
+    """A lock held while the supervisor lives: a second one (logon task and Startup folder both) exits at once."""
+    f = open(path, "a+")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def supervise(cfg: dict) -> int:
+    setup_logs(cfg, "supervisor")
+    lock = _single_instance(os.path.join(HERE, "supervisor.lock"))
+    if lock is None:
+        log.info("another supervisor is running")
+        return 0
+    delay = 10.0
+    flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+    while True:
+        if os.path.exists(stop_file()):
+            os.remove(stop_file())
+            log.info("stopped (STOP file)")
+            return 0
+        began = time.monotonic()
+        code = subprocess.call([sys.executable, os.path.join(HERE, "voice_worker.py"), "run", "--config", cfg["_path"]],
+                               cwd=HERE, creationflags=flags)
+        if code == EXIT_UPDATED:
+            log.info("restarting after an update")
+            continue
+        if os.path.exists(stop_file()):
+            continue
+        if time.monotonic() - began > 300:
+            delay = 10.0
+        log.warning("worker ended (exit %s): started again in %.0f s", code, delay)
+        end = time.monotonic() + delay
+        while time.monotonic() < end and not os.path.exists(stop_file()):
+            time.sleep(1.0)
+        delay = min(delay * 2, 300.0)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Voice worker of a machine (see the module documentation)")
+    ap.add_argument("command", nargs="?", default="run", choices=["run", "supervise", "stop", "fingerprint"])
+    ap.add_argument("--config")
+    ap.add_argument("--self-check", action="store_true")
+    a = ap.parse_args(argv)
+    path = config_path(a.config)
+    if a.command == "stop":
+        open(stop_file(), "w").close()
+        print("asked to stop (a computation already started is finished first)")
+        return 0
+    try:
+        cfg = load_config(path)
+    except (OSError, ValueError) as e:
+        print(f"settings unusable: {e}", file=sys.stderr)
+        return 2
+    cfg["_path"] = os.path.abspath(path)
+    if a.self_check:
+        import websockets.sync.client  # noqa: F401  (the dependencies are there)
+
+        assert ed25519.verify(ed25519.public_key(bytes(32)), b"", ed25519.sign(bytes(32), b""))
+        print("ok")
+        return 0
+    if a.command == "fingerprint":
+        print(token_fingerprint(cfg["token"]))
+        return 0
+    return supervise(cfg) if a.command == "supervise" else run(cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
