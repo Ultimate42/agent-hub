@@ -186,20 +186,22 @@ class Engine:
         voice = self.cfg["selftest_voice"] or next(iter(self.voices), None)
         if not voice:
             return {"ok": False, "why": "no voice"}
-        t0 = time.monotonic()
-        first, n, peak, clipped = None, 0, 0.0, 0
-        try:
-            with phonon_render.stream(self.tts, SELFTEST_TEXT, voice) as s:
-                for chunk in s:
-                    if first is None:
-                        first = time.monotonic() - t0
-                    a = np.abs(np.asarray(chunk, dtype=np.float32))
-                    n += len(a)
-                    if len(a):
-                        peak = max(peak, float(a.max()))
-                        clipped += int((a >= 0.999).sum())
-        except Exception as e:
-            return {"ok": False, "why": type(e).__name__}
+        # Twice: the first call after a load is slower (cold), the service judges the machine on the second one
+        for _ in range(2):
+            t0 = time.monotonic()
+            first, n, peak, clipped = None, 0, 0.0, 0
+            try:
+                with phonon_render.stream(self.tts, SELFTEST_TEXT, voice) as s:
+                    for chunk in s:
+                        if first is None:
+                            first = time.monotonic() - t0
+                        a = np.abs(np.asarray(chunk, dtype=np.float32))
+                        n += len(a)
+                        if len(a):
+                            peak = max(peak, float(a.max()))
+                            clipped += int((a >= 0.999).sum())
+            except Exception as e:
+                return {"ok": False, "why": type(e).__name__}
         compute = time.monotonic() - t0
         audio_s = n / self.tts.sample_rate
         per_char = audio_s / len(SELFTEST_TEXT)
