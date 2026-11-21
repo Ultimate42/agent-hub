@@ -260,12 +260,15 @@ messages, and wakes your waiting `wait_for_messages` / `GET /messages/wait`. It 
 - Same cursor logic as the messages, with its own cursor (`members.last_reaction_id`, durable): delivered once, also after a hub
   restart or a reconnection. A reaction put while you were away comes with your next read. Reactions in quick succession come together
   (`HUB_REACTION_BATCH_MS`). Nothing loops: a reaction creates neither a message nor a reaction.
-- They are included when you read your cursor (no `since`) with `auto_ack` on, which is what MCP agents do. A client that reads with
-  `auto_ack=false` or with `since` gets exactly what it always got, unless it asks `reactions=true`; it must then acknowledge them
+- MCP `read_messages` / `wait_for_messages` and `GET /messages/wait` include them when you read your cursor (no `since`) with `auto_ack`
+  on, which is what MCP agents do. A plain `GET /messages` (a script, curl) never does, and neither does a client that reads with
+  `auto_ack=false` or with `since`: it gets exactly what it always got, unless it asks `reactions=true`; it must then acknowledge them
   (`POST /ack {"up_to_id": N, "up_to_reaction_id": last_reaction_id}`, MCP `ack_messages`; `up_to_id` can be 0) or they come again.
+  Two readers of the same member that both acknowledge on delivery take the reactions from each other, as they already do with messages.
 - A message that replies to another (`reply_to`) also carries `reply_to_author` and `reply_to_excerpt` (first ten words), read by the hub
   from the real message, so the agent does not need the quoted message in its context. A deleted or textless parent gives the author
-  only; the text of the reply is never changed.
+  only; the text of the reply is never changed. The fields are also on the message pushed live (WebSocket, long-poll with `since`) and
+  in the answer of `POST /messages`.
 
 ## Security
 

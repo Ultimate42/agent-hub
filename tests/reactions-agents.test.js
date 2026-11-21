@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
 import Database from 'better-sqlite3';
+import WebSocket from 'ws';
 import { tmpDir } from './tmp.js';
 import { excerpt } from '../src/utils/excerpt.js';
 import { reactionText } from '../src/utils/reaction-text.js';
@@ -209,17 +210,21 @@ describe('reactions delivered to agents', () => {
   test('REST long-polls: cursor mode wakes; since mode wakes only when asked', async () => {
     const id = await say(agent, 'message pour le REST');
     await drain(agent);
+    const tCursor = Date.now();
     const cursorWait = fetch(`${BASE}/api/rooms/${room.room_token}/messages/wait?timeout=10000`, { headers: { Authorization: `Bearer ${agent}` } }).then(r => r.json());
     await sleep(200);
     await call('react', { member_token: human, message_id: id, emoji: '👍' });
     const a = await cursorWait;
+    assert.ok(Date.now() - tCursor < 4000, `woken by the reaction, not by its timeout (${Date.now() - tCursor} ms)`);
     assert.strictEqual(a.messages.length, 0); assert.strictEqual(a.reactions_received.length, 1);
 
     const last = (await rest(`/rooms/${room.room_token}/messages?mode=recent&limit=1`, agent)).messages[0].id;
+    const tSince = Date.now();
     const sinceAsked = fetch(`${BASE}/api/rooms/${room.room_token}/messages/wait?since=${last}&reactions=true&auto_ack=false&timeout=10000`, { headers: { Authorization: `Bearer ${agent}` } }).then(r => r.json());
     await sleep(200);
     await call('react', { member_token: human, message_id: id, emoji: '🎉' });
     const b = await sinceAsked;
+    assert.ok(Date.now() - tSince < 4000, `woken by the reaction, not by its timeout (${Date.now() - tSince} ms)`);
     assert.strictEqual(b.messages.length, 0); assert.strictEqual(b.reactions_received.length, 1);
     assert.strictEqual(b.reactions_received[0].emoji, '🎉');
     assert.strictEqual(b.last_id, last);
@@ -232,6 +237,96 @@ describe('reactions delivered to agents', () => {
     const legacy = await rest(`/rooms/${room.room_token}/messages/wait?since=${last}&auto_ack=false&timeout=900`, agent);
     assert.deepStrictEqual(legacy.messages, []); assert.strictEqual(legacy.reactions_received, undefined);
     assert.ok(Date.now() - t0 >= 800, 'it waited for its timeout, it did not spin');
+    await drain(agent);
+  });
+
+  test('a plain REST read (a script, since=0 or none) neither shows nor consumes the reactions another reader of the member waits for', async () => {
+    const id = await say(agent, 'message pour la lecture simple');
+    await drain(agent);
+    await call('react', { member_token: human, message_id: id, emoji: '👍' });
+    await sleep(BATCH_MS + 200);
+    for (const q of ['', '?since=0', '?since=0&limit=50', '?auto_ack=false']) {
+      const plain = await rest(`/rooms/${room.room_token}/messages${q}`, agent);
+      assert.strictEqual(plain.reactions_received, undefined, `GET /messages${q}`);
+    }
+    const asked = await rest(`/rooms/${room.room_token}/messages?reactions=true&auto_ack=false`, agent);
+    assert.strictEqual(asked.reactions_received.length, 1, 'asked for: shown');
+    assert.strictEqual(asked.reactions_remaining, 0);
+    const poller = await call('wait_for_messages', { member_token: agent, timeout: 3000 });
+    assert.strictEqual(poller.reactions_received.length, 1, 'still there for the reader that waits (auto_ack=false above did not consume it)');
+  });
+
+  test('mode=recent is a history view: it neither shows nor consumes reactions', async () => {
+    const id = await say(agent, 'message pour le mode recent');
+    await drain(agent);
+    await call('react', { member_token: human, message_id: id, emoji: '👍' });
+    await sleep(BATCH_MS + 200);
+    const recent = await rest(`/rooms/${room.room_token}/messages?mode=recent&limit=5&reactions=true`, agent);
+    assert.strictEqual(recent.reactions_received, undefined);
+    const after = await call('wait_for_messages', { member_token: agent, timeout: 3000 });
+    assert.strictEqual(after.reactions_received.length, 1);
+  });
+
+  test('the reaction cursor never goes backwards: an older acknowledgement does not bring a reaction back', async () => {
+    const id = await say(agent, 'message pour le curseur');
+    await drain(agent);
+    await call('react', { member_token: human, message_id: id, emoji: '👍' });
+    const got = await call('wait_for_messages', { member_token: agent, timeout: 5000 });
+    assert.strictEqual(got.reactions_received.length, 1);
+    const ack = await call('ack_messages', { member_token: agent, up_to_id: 0, up_to_reaction_id: 0 });
+    assert.strictEqual(ack.last_reaction_id, got.last_reaction_id);
+    const again = await call('wait_for_messages', { member_token: agent, timeout: 600 });
+    assert.strictEqual(again.reactions_received, undefined);
+  });
+
+  test('a human\'s reaction on their own message is neither delivered nor waking; a message deleted before delivery brings nothing', async () => {
+    const mineH = await say(human, 'Message de Alice pour sa propre reaction');
+    await drain(human);
+    const t0 = Date.now();
+    const waiting = call('wait_for_messages', { member_token: human, timeout: 1200 });
+    await sleep(100);
+    await call('react', { member_token: human, message_id: mineH, emoji: '👍' });
+    const r = await waiting;
+    assert.strictEqual(r.reactions_received, undefined);
+    assert.ok(Date.now() - t0 >= 1100, 'it did not return early');
+    const later = await call('wait_for_messages', { member_token: human, timeout: 500 });
+    assert.strictEqual(later.reactions_received, undefined, 'not delivered at the next read either');
+
+    const gone = await say(agent, 'Je vais etre supprime avant la livraison');
+    await drain(agent);
+    await call('react', { member_token: human, message_id: gone, emoji: '👍' });
+    await call('delete_message', { member_token: agent, message_id: gone });
+    await sleep(BATCH_MS + 200);
+    const none = await call('wait_for_messages', { member_token: agent, timeout: 600 });
+    assert.strictEqual(none.reactions_received, undefined);
+    const refused = await rpc('react', { member_token: human, message_id: gone, emoji: '🎉' });
+    assert.ok(refused.isError, 'no reaction on a deleted message');
+  });
+
+  test('a reaction put just before the wait times out is delivered with that answer', async () => {
+    const id = await say(agent, 'message pour la fin de delai');
+    await drain(agent);
+    const t0 = Date.now();
+    const waiting = call('wait_for_messages', { member_token: agent, timeout: 120 }); // shorter than the pause of the batch
+    await sleep(30);
+    await call('react', { member_token: human, message_id: id, emoji: '👍' });
+    const r = await waiting;
+    assert.ok(Date.now() - t0 < BATCH_MS, 'answered at its own timeout, not at the end of the pause');
+    assert.strictEqual(r.reactions_received.length, 1, 'the last look at the timeout sees the reaction');
+  });
+
+  test('REST since mode, reactions not asked: a reaction does not end the wait early', async () => {
+    const id = await say(agent, 'message pour le since non demande');
+    await drain(agent);
+    const last = (await rest(`/rooms/${room.room_token}/messages?mode=recent&limit=1`, agent)).messages[0].id;
+    const t0 = Date.now();
+    const waiting = rest(`/rooms/${room.room_token}/messages/wait?since=${last}&auto_ack=false&timeout=1500`, agent);
+    await sleep(100);
+    await call('react', { member_token: human, message_id: id, emoji: '👍' });
+    const r = await waiting;
+    assert.ok(Date.now() - t0 >= 1400, `it waited for its timeout (${Date.now() - t0} ms)`);
+    assert.deepStrictEqual(r.messages, []);
+    assert.strictEqual(r.reactions_received, undefined);
     await drain(agent);
   });
 
@@ -320,6 +415,31 @@ describe('quoted messages carry the author and first words of the message they a
     assert.strictEqual(search.messages.find(x => x.id === reply).reply_to_author, 'Agent');
     assert.strictEqual(m.reactions, undefined);
     assert.strictEqual(viaWait.messages.find(x => x.id === parent), undefined);
+  });
+
+  test('the message pushed live (WebSocket, REST since long-poll, the post answer) carries the same fields', async () => {
+    const parent = await say(agent, 'Le plan de la semaine avec trois etapes et un calendrier');
+    await drain(agent);
+    const events = [];
+    const ws = new WebSocket(`ws://localhost:${PORT}/ws?token=${agent}`);
+    ws.on('message', d => events.push(JSON.parse(d.toString())));
+    await new Promise(r => ws.on('open', r));
+    const last = (await rest(`/rooms/${room.room_token}/messages?mode=recent&limit=1`, agent)).messages[0].id;
+    const sinceWait = rest(`/rooms/${room.room_token}/messages/wait?since=${last}&timeout=5000`, agent);
+    await sleep(150);
+    const posted = await restPost(`/rooms/${room.room_token}/messages`, human, { content: 'Oui', reply_to: parent });
+    const pushed = await sinceWait;
+    await sleep(200);
+    ws.close();
+    const want = { reply_to_author: 'Agent', reply_to_excerpt: 'Le plan de la semaine avec trois etapes et un…' };
+    assert.strictEqual(posted.reply_to_author, want.reply_to_author);
+    assert.strictEqual(posted.reply_to_excerpt, want.reply_to_excerpt);
+    const viaPoll = pushed.messages.find(m => m.id === posted.id);
+    assert.strictEqual(viaPoll.reply_to_author, 'Agent'); assert.strictEqual(viaPoll.reply_to_excerpt, want.reply_to_excerpt);
+    const viaWs = events.find(e => e.id === posted.id);
+    assert.strictEqual(viaWs.reply_to_author, 'Agent'); assert.strictEqual(viaWs.reply_to_excerpt, want.reply_to_excerpt);
+    const plain = await restPost(`/rooms/${room.room_token}/messages`, human, { content: 'Sans citation' });
+    assert.strictEqual('reply_to_author' in plain, false);
   });
 
   test('a message that quotes nothing gets no such field; a parent that is itself a reply is excerpted from its own words; a deleted parent gives the author only', async () => {

@@ -370,6 +370,7 @@ export function postMessage(member, { content, type = 'message', reply_to, attac
     author: member.name,
     author_role: member.role,
     reply_to: replyTo ?? undefined,
+    ...(replyTo ? database.getReplyFields(replyTo) : {}),
     attachments: attachmentList,
     created_at: new Date().toISOString()
   };

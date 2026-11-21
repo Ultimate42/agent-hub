@@ -252,8 +252,9 @@ router.post('/rooms/:token/messages', (req, res) => {
  * Without since: returns the member's UNREAD messages (own excluded, id order, paginated);
  * if nothing is unread, returns recent history (history: true).
  * Reactions that humans put on YOUR messages come in reactions_received [{id, message_id, by, emoji, at, message_author,
- * message_excerpt, text}] (+ last_reaction_id, reactions_remaining): by default when you read your cursor (no since) with auto_ack
- * on, or when asked with reactions=true (never with mode=recent). Like the messages they are acknowledged on delivery, or with
+ * message_excerpt, text}] (+ last_reaction_id, reactions_remaining) only when asked with reactions=true (never with mode=recent): a
+ * plain read (a script, a curl) must not consume what another reader of the same member waits for. GET /messages/wait and MCP
+ * include them by default for a cursor reader with auto_ack on. Like the messages they are acknowledged on delivery, or with
  * auto_ack=false by POST /ack {up_to_reaction_id}.
  */
 router.get('/rooms/:token/messages', (req, res) => {
@@ -293,7 +294,7 @@ router.get('/rooms/:token/messages', (req, res) => {
 
   const info = settleDelivery(member, history ? [] : messages, { since, autoAck });
   // mode=recent is a plain history view: it touches no cursor, reactions included
-  const reactions = recentOnly ? {} : takeReactions(member, { autoAck, include: wantsReactions({ since, autoAck, reactions: req.query.reactions }) });
+  const reactions = recentOnly ? {} : takeReactions(member, { autoAck, include: parseBool(req.query.reactions, false) });
   res.json({
     messages,
     last_id: messages.length > 0 ? messages[messages.length - 1].id : (since || info.last_read_id),

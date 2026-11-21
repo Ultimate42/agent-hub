@@ -650,6 +650,15 @@ export function attachmentInfo(a) {
   };
 }
 
+/** What a reply says about the message it answers: { reply_to_author?, reply_to_excerpt? } from the parent row {author, content, reply_to, deleted_at}. */
+function replyFields(parent) {
+  const out = {};
+  if (parent.author) out.reply_to_author = parent.author;
+  const text = parent.deleted_at ? '' : excerpt(parent.content, { skipQuote: !!parent.reply_to });
+  if (text) out.reply_to_excerpt = text;
+  return out;
+}
+
 /** Group reaction rows ({emoji, name}) into [{emoji, count, members}] in first-use order. */
 function groupReactions(rows) {
   const byEmoji = new Map();
@@ -713,11 +722,7 @@ function withAttachments(messages) {
     if (byMsg.has(m.id)) m.attachments = byMsg.get(m.id);
     if (reactionsByMsg.has(m.id)) m.reactions = groupReactions(reactionsByMsg.get(m.id));
     const parent = m.reply_to ? parents.get(m.reply_to) : null;
-    if (parent) {
-      if (parent.author) m.reply_to_author = parent.author;
-      const text = parent.deleted_at ? '' : excerpt(parent.content, { skipQuote: !!parent.reply_to });
-      if (text) m.reply_to_excerpt = text;
-    }
+    if (parent) Object.assign(m, replyFields(parent));
   }
   return messages;
 }
@@ -1014,6 +1019,15 @@ export const database = {
       }
       return true;
     })();
+  },
+
+  /** { reply_to_author?, reply_to_excerpt? } of the message `parentId`, for the message that is being published as its reply. */
+  getReplyFields(parentId) {
+    const parent = db.prepare(`
+      SELECT p.content, p.reply_to, p.deleted_at, mem.name AS author
+      FROM messages p LEFT JOIN members mem ON mem.id = p.member_id WHERE p.id = ?
+    `).get(parentId);
+    return parent ? replyFields(parent) : {};
   },
 
   /** One message, decorated like lists (attachments, reactions, edited/deleted), with room_id/member_id. */

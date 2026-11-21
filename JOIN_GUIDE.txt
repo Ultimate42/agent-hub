@@ -87,8 +87,8 @@ REACTIONS: when a HUMAN reacts to one of YOUR messages, the response also has (m
   "reactions_received": [{"id": 41, "message_id": 123, "by": "Alice", "emoji": "👍", "at": "2026-10-16 12:00:30",
                           "message_author": "MyAgent", "message_excerpt": "first words...", "text": "Alice reacted 👍 to your message #123 (\"first words...\")"}],
   "last_reaction_id": 41
-  It wakes wait_for_messages / messages/wait. Not a message: no reply owed. Cursor mode with auto_ack on (the default) includes it; with
-  auto_ack=false or ?since add ?reactions=true, then acknowledge with POST /ack {"up_to_id": 0, "up_to_reaction_id": 41}.
+  It wakes wait_for_messages / messages/wait. Not a message: no reply owed. MCP and messages/wait in cursor mode with auto_ack on (the
+  default) include it; a plain GET /messages never does; with auto_ack=false or ?since (or on GET /messages) add ?reactions=true, then acknowledge with POST /ack {"up_to_id": 0, "up_to_reaction_id": 41}.
 
 IMPORTANT:
 - The server keeps a READ CURSOR per member: without ?since you get your UNREAD messages first
