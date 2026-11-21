@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -305,6 +306,166 @@ class TrialTests(unittest.TestCase):
         self.assertIn("stopped on request", open(os.path.join(self.d, "logs", "supervisor.log")).read())
         self.assertEqual(run("start").returncode, 0)
         self.assertFalse(os.path.exists(os.path.join(self.d, "DISABLED")))
+
+
+class LiveHub:
+    """A hub for the real program: WebSocket /machines/ws (welcome, then listens) and the release route over HTTP on
+    the same port. mode: 'ok' serves `published`, 'broken' answers 500."""
+
+    def __init__(self):
+        from websockets.sync.server import serve
+
+        self.mode, self.published, self.connections = "ok", None, 0
+        hub = self
+
+        def process_request(connection, request):
+            if request.path.startswith("/api/machines/worker/release"):
+                if hub.mode != "ok" or hub.published is None:
+                    return connection.respond(500, "broken\n")
+                return connection.respond(200, json.dumps(hub.published))
+            return None
+
+        def handler(ws):
+            hub.connections += 1
+            ws.send(json.dumps({"t": "welcome", "name": "bench"}))
+            try:
+                for _ in ws:
+                    pass
+            except Exception:
+                pass
+
+        self.server = serve(handler, "127.0.0.1", 0, process_request=process_request)
+        self.port = self.server.socket.getsockname()[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+
+
+BROKEN_UPDATER = (
+    "    def _get(self, path: str) -> bytes:\n",
+    "    def _get(self, path: str) -> bytes:\n"
+    "        if \"run\" in sys.argv:\n"
+    "            raise RuntimeError(\"a bug of this release in its updater\")\n",
+)
+
+
+class ConfirmationTests(unittest.TestCase):
+    """R1: a new version is confirmed only once ITS OWN update check worked; one that connects but whose updater is
+    broken is never kept, and the supervisor (still on the old code) puts it back."""
+
+    def setUp(self):
+        self.hub = LiveHub()
+        self.addCleanup(self.hub.close)
+        self.d = tempfile.mkdtemp(prefix="voice-worker-confirm-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for n in ("voice_worker.py", "phonon_render.py", "ed25519.py"):
+            shutil.copy(os.path.join(WORKER_DIR, n), self.d)
+        os.makedirs(os.path.join(self.d, "update"))
+        with open(os.path.join(self.d, "release.json"), "w") as f:
+            json.dump({"version": 2, "files": []}, f)
+        self.hub.published = signed(2, [entry("voice_worker.py", b"x")])
+        self.cfg = os.path.join(self.d, "voice-worker.json")
+        with open(self.cfg, "w") as f:
+            json.dump({"hub_url": f"ws://127.0.0.1:{self.hub.port}/machines/ws", "token": "t" * 30, "model_dir": self.d,
+                       "voices_dir": self.d, "release_public_key": PUBLIC, "update_check_s": 1, "update_trial_s": 1,
+                       "update_trial_max_s": 3, "update_trial_grace_s": 0, "priority": "normal"}, f)
+        self.trial = os.path.join(self.d, "update", "trial.json")
+        with open(self.trial, "w") as f:
+            json.dump({"version": 2, "failures": 0, "since": time.time()}, f)
+
+    def run_worker(self, seconds):
+        p = subprocess.Popen([sys.executable, os.path.join(self.d, "voice_worker.py"), "run", "--config", self.cfg],
+                             cwd=self.d, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(seconds)
+        p.terminate()
+        p.wait(30)
+
+    def test_connected_but_updater_broken_is_not_confirmed(self):
+        self.hub.mode = "broken"
+        self.run_worker(12)   # connected all along, the trial delay passed many times
+        self.assertGreater(self.hub.connections, 0)
+        self.assertTrue(os.path.exists(self.trial), "not confirmed: its update check never worked")
+
+    def test_confirmed_once_its_update_check_verified_the_release(self):
+        self.run_worker(12)
+        self.assertFalse(os.path.exists(self.trial))
+        self.assertIn("version 2 confirmed", open(os.path.join(self.d, "logs", "voice-worker.log")).read())
+
+    def test_supervisor_puts_back_a_version_never_confirmed_while_the_hub_answers(self):
+        os.makedirs(os.path.join(self.d, "update", "previous"))
+        shutil.copy(os.path.join(WORKER_DIR, "voice_worker.py"), os.path.join(self.d, "update", "previous", "voice_worker.py"))
+        with open(os.path.join(self.d, "update", "previous", "release.json"), "w") as f:
+            json.dump({"version": 1, "files": []}, f)
+        # the installed version 2: connects fine, but its update check fails whenever it runs as the worker
+        code = open(os.path.join(WORKER_DIR, "voice_worker.py")).read()
+        broken = code.replace(*BROKEN_UPDATER, 1)
+        self.assertNotEqual(code, broken)
+        with open(os.path.join(self.d, "voice_worker.py"), "w") as f:
+            f.write(broken)
+        with open(self.trial, "w") as f:
+            json.dump({"version": 2, "failures": 0, "since": time.time() - 10}, f)
+        sup = subprocess.Popen([sys.executable, os.path.join(self.d, "voice_worker.py"), "supervise", "--config", self.cfg],
+                               cwd=self.d, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            end = time.monotonic() + 60
+            while time.monotonic() < end and os.path.exists(self.trial):
+                time.sleep(0.5)
+            self.assertFalse(os.path.exists(self.trial))
+            self.assertEqual(json.load(open(os.path.join(self.d, "release.json")))["version"], 1)
+            self.assertEqual(json.load(open(os.path.join(self.d, "update", "refused.json"))), [2])
+            self.assertIn("never confirmed", open(os.path.join(self.d, "logs", "supervisor.log")).read())
+        finally:
+            open(os.path.join(self.d, "STOP"), "w").close()
+            try:
+                sup.wait(60)
+            except subprocess.TimeoutExpired:
+                sup.kill()
+                sup.wait()
+
+
+class JoinerTests(unittest.TestCase):
+    """Pieces joined with the pause of a sentence end, nothing else changed."""
+
+    def test_joins_cut_to_a_sentence_pause_and_nothing_else(self):
+        import numpy as np
+
+        sr = 24000
+        sil = lambda s: np.zeros(int(s * sr), dtype=np.float32)  # noqa: E731
+        tone = lambda s: (0.3 * np.sin(np.arange(int(s * sr)) * 2 * np.pi * 220 / sr)).astype(np.float32)  # noqa: E731
+        pieces = [np.concatenate([sil(0.1), tone(1), sil(0.6), tone(0.5), sil(0.5)]),   # a pause inside: kept
+                  np.concatenate([sil(0.3), tone(1), sil(0.5)]),
+                  np.concatenate([sil(0.25), tone(1), sil(0.4)])]                        # the last: tail kept
+        j = voice_worker.Joiner(len(pieces), sr)
+        out, first_out = [], None
+        for i, p in enumerate(pieces):
+            j.start(i)
+            for k in range(0, len(p), 1920):
+                y = j.feed(p[k:k + 1920])
+                if first_out is None:
+                    first_out = len(y)
+                out.append(y)
+            out.append(j.end())
+        x = np.concatenate(out)
+        self.assertEqual(first_out, 1920, "the first chunk (silence before speech) is sent at once")
+        loud = np.abs(x) > 0.01
+        runs, run = [], 0
+        for v in loud:
+            if v:
+                if run:
+                    runs.append(run / sr)
+                run = 0
+            else:
+                run += 1
+        tail = run / sr
+        gaps = [g for g in runs if g > 0.05]
+        self.assertAlmostEqual(gaps.pop(0), 0.1, delta=0.03)  # the silence before the first speech: untouched
+        self.assertEqual(len(gaps), 3, gaps)               # inner pause, then the two joins
+        self.assertAlmostEqual(gaps[0], 0.6, delta=0.03)   # inside a piece: untouched
+        self.assertAlmostEqual(gaps[1], 0.24, delta=0.03)  # joins: 0.12 + 0.12
+        self.assertAlmostEqual(gaps[2], 0.24, delta=0.03)
+        self.assertAlmostEqual(tail, 0.4, delta=0.03)      # the end of the last piece: untouched
+        self.assertEqual(int(loud.sum()), int(sum((np.abs(p) > 0.01).sum() for p in pieces)), "no speech lost")
 
 
 class SettingsTests(unittest.TestCase):

@@ -56,7 +56,12 @@ DEFAULTS = {
     "quant": "q8_0", "lang": "fr", "rewrites": "all",
     "threads": 2, "priority": "idle",          # idle | below_normal | normal
     "idle_unload_s": 600, "update_check_s": 3600,
-    "update_trial_s": 30,                      # a new version is kept once connected to the hub this long
+    "update_trial_s": 30,                      # a new version is kept once connected this long AND one of its update
+                                               # checks verified the published release (its own updater works)
+    "update_trial_max_s": 1800,                # still unconfirmed after this, while the supervisor reads and verifies
+                                               # the published release itself: the new version is put back
+    "update_trial_grace_s": 60,                # ...and the hub has answered long enough for it to confirm (after an
+                                               # outage: update_trial_s + one update check + this)
     "release_public_key": None,                # base64 of the 32-byte Ed25519 public key of the publishing server
     "log_dir": None,                           # default: <install>/logs
     "selftest_voice": None,                    # default: the first voice file of voices_dir
@@ -254,6 +259,57 @@ class Engine:
 
 # --- the connection -------------------------------------------------------------------------------------------------
 
+class Joiner:
+    """Joins the pieces of a job like sentences of one text: between two pieces, the engine's own trailing and leading
+    silences (~0.75 s together, measured) are cut down to `keep_s` each (0.12 + 0.12 s: the median pause between two
+    sentences of a whole text, measured 0.24 s). Inside a piece nothing changes, and nothing is held before the first
+    speech of a piece: the first sound of a job is never delayed. Only a silence after speech is held until speech
+    resumes (sent then, untouched) or the piece ends (cut)."""
+
+    def __init__(self, pieces: int, rate: int, keep_s: float = 0.12, threshold: float = 0.01):
+        import numpy as np
+
+        self.np, self.last, self.keep, self.thr = np, pieces - 1, int(keep_s * rate), threshold
+        self.frame = max(1, rate // 50)  # 20 ms
+        self.index, self.lead, self.spoke = 0, False, False
+        self.held = np.zeros(0, dtype=np.float32)
+
+    def _loud(self, x):
+        np, n = self.np, len(x) // self.frame
+        if not n:
+            return np.zeros(0, dtype=bool)
+        return np.sqrt(np.mean(x[: n * self.frame].reshape(n, self.frame) ** 2, axis=1)) >= self.thr
+
+    def start(self, index: int):
+        self.index, self.lead, self.spoke = index, index > 0, False
+        self.held = self.np.zeros(0, dtype=self.np.float32)
+
+    def feed(self, chunk):
+        np = self.np
+        x = np.concatenate([self.held, np.asarray(chunk, dtype=np.float32)])
+        self.held = np.zeros(0, dtype=np.float32)
+        loud = self._loud(x)
+        if self.lead:  # leading silence of a piece after the first: keep at most `keep` of it
+            if not loud.any():
+                self.held = x[-self.keep:]
+                return np.zeros(0, dtype=np.float32)
+            x = x[max(0, int(np.argmax(loud)) * self.frame - self.keep):]
+            loud = self._loud(x)
+            self.lead = False
+        if self.index < self.last and loud.any():
+            self.spoke = True
+            end = (int(np.nonzero(loud)[0][-1]) + 1) * self.frame
+            self.held, x = x[end:], x[:end]
+        elif self.index < self.last and self.spoke:
+            self.held, x = x, x[:0]  # silence after speech: maybe the end of the piece
+        return x
+
+    def end(self):
+        """End of a piece: what is held, cut to `keep` unless it is the last piece."""
+        held, self.held = self.held, self.np.zeros(0, dtype=self.np.float32)
+        return held[: self.keep] if self.index < self.last else held
+
+
 class Gone(Exception):
     """The connection to the hub is closed."""
 
@@ -269,6 +325,7 @@ class Worker:
         self.last_work = time.monotonic()
         self.pending_update = None   # (folder, release) of a verified release, installed once idle
         self.version = installed_version()
+        self.update_ok = False       # one update check of this version read and verified the published release
         self.rendering = self.engine.rendering()
 
     # sending (from the main thread and the job thread)
@@ -343,7 +400,8 @@ class Worker:
                 now = time.monotonic()
                 if probe and now - connected_at > 15:
                     return False
-                if not confirmed and now - connected_at >= float(self.cfg["update_trial_s"]):
+                # kept only if it holds its connection AND its own updater works (else it could never be replaced)
+                if not confirmed and self.update_ok and now - connected_at >= float(self.cfg["update_trial_s"]):
                     confirmed = True
                     confirm_trial()
                 if now >= next_unload_check:
@@ -425,19 +483,29 @@ class Worker:
         try:
             if not self.engine.loaded:
                 self.engine.load()  # under the engine's lock: waits for a load already under way
+            joiner = Joiner(len(texts), self.engine.tts.sample_rate)
+
+            def send(x):
+                nonlocal first, samples
+                if not len(x):
+                    return
+                pcm = phonon_render.pcm16(x)
+                if first is None:
+                    first = time.monotonic() - t0
+                samples += len(pcm) // 2
+                self._send(prefix + pcm)
+
             for index, text in enumerate(texts):
+                joiner.start(index)
                 with phonon_render.stream(self.engine.tts, text, voice) as s:
                     for chunk in s:
                         if job["cancel"].is_set():
                             break
-                        pcm = phonon_render.pcm16(chunk)
-                        if first is None:
-                            first = time.monotonic() - t0
-                        samples += len(pcm) // 2
-                        self._send(prefix + pcm)
+                        send(joiner.feed(chunk))
                 if job["cancel"].is_set():
                     outcome = "cancelled"
                     break
+                send(joiner.end())
                 # end of a piece: the service may hand what is left to another source here (no sound twice)
                 self.send_json({"t": "piece", "id": job["id"], "i": index})
             compute = time.monotonic() - t0
@@ -591,6 +659,8 @@ class Updater(threading.Thread):
                 return None
             raise
         release = verify_release(published, self.cfg["release_public_key"], installed_version())
+        if (release is not None or _refusal in ("same", "older")) and self.worker is not None:
+            self.worker.update_ok = True  # this program's update path works: the published release was read and verified
         if release is None:
             if _refusal in ("signature", "malformed"):  # possibly read while it was being published
                 raise RuntimeError("release refused: " + _refusal)
@@ -645,6 +715,8 @@ class Updater(threading.Thread):
         names = [f["name"] for f in release["files"]]
         backup = os.path.join(HERE, "update", "previous")
         replaced = []
+        # The trial marker first: a power cut in the middle of the replacements leaves a trial the supervisor can undo
+        write_json(update_file("trial.json"), {"version": release["version"], "failures": 0, "since": time.time()})
         try:
             shutil.rmtree(backup, ignore_errors=True)
             os.makedirs(backup)
@@ -666,10 +738,13 @@ class Updater(threading.Thread):
                 except OSError:
                     pass
             log.warning("update %s not installed (%s): previous files kept", release["version"], type(e).__name__)
+            try:
+                os.remove(update_file("trial.json"))
+            except OSError:
+                pass
             return False
         shutil.rmtree(staging, ignore_errors=True)
-        # On trial until it held its connection `update_trial_s`; the supervisor puts update/previous back if it fails
-        write_json(update_file("trial.json"), {"version": release["version"], "failures": 0})
+        # On trial until it held its connection and its own update check worked; the supervisor puts it back otherwise
         log.info("update installed: version %s (on trial)", installed_version())
         return True
 
@@ -775,6 +850,40 @@ def roll_back_if_failing() -> bool:
     if trial["failures"] < TRIAL_FAILURES:
         write_json(update_file("trial.json"), trial)
         return False
+    return roll_back(trial, f"failed {trial['failures']} times at start")
+
+
+_hub_ok_since = None  # when the supervisor's own release checks started to succeed without a break
+
+
+def trial_overdue(cfg: dict) -> bool:
+    """A version on trial for more than `update_trial_max_s` that never confirmed, while THIS program (the supervisor,
+    still on the code it started with) can read and verify the published release: the new version's connection or
+    update path is broken. True: put it back. Hub unreachable: False (an outage must not refuse a sound version)."""
+    global _hub_ok_since
+    trial = read_json(update_file("trial.json"), None)
+    if not isinstance(trial, dict) or not isinstance(trial.get("since"), (int, float)):
+        return False
+    if time.time() - trial["since"] < float(cfg["update_trial_max_s"]):
+        return False
+    try:
+        published = json.loads(Updater(cfg, None, threading.Event())._get("/api/machines/worker/release"))
+        ok = verify_release(published, cfg["release_public_key"], -1) is not None
+    except Exception as e:
+        log.info("trial overdue but the hub's release cannot be read (%s): waiting", type(e).__name__)
+        ok = False
+    if not ok:
+        _hub_ok_since = None
+        return False
+    now = time.monotonic()
+    if _hub_ok_since is None:
+        _hub_ok_since = now
+    # After an outage the new version gets the time to hold its connection and run one update check
+    grace = (float(cfg["update_trial_s"]) + min(float(cfg["update_check_s"]), 300.0) + float(cfg["update_trial_grace_s"]))
+    return now - _hub_ok_since >= grace
+
+
+def roll_back(trial: dict, why: str) -> bool:
     previous = update_file("previous")
     if not os.path.isfile(os.path.join(previous, "voice_worker.py")):
         log.warning("version %s fails at start and no previous version is kept", trial.get("version"))
@@ -784,8 +893,7 @@ def roll_back_if_failing() -> bool:
     refused = read_json(update_file("refused.json"), [])
     write_json(update_file("refused.json"), sorted(set(refused) | {trial.get("version")}))
     os.remove(update_file("trial.json"))
-    log.warning("version %s failed %d times at start: version %s put back", trial.get("version"), trial["failures"],
-                installed_version())
+    log.warning("version %s %s: version %s put back", trial.get("version"), why, installed_version())
     return True
 
 
@@ -808,8 +916,31 @@ def supervise(cfg: dict) -> int:
             log.info("stopped (STOP file)")
             return 0
         began = time.monotonic()
-        code = subprocess.call([sys.executable, os.path.join(HERE, "voice_worker.py"), "run", "--config", cfg["_path"]],
-                               cwd=HERE, creationflags=flags)
+        child = subprocess.Popen([sys.executable, os.path.join(HERE, "voice_worker.py"), "run", "--config", cfg["_path"]],
+                                 cwd=HERE, creationflags=flags)
+        look_every = min(60.0, max(1.0, float(cfg["update_trial_max_s"]) / 4))
+        overdue, next_look = False, time.monotonic() + look_every
+        while True:
+            try:
+                code = child.wait(timeout=5)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            if time.monotonic() >= next_look:
+                next_look = time.monotonic() + look_every
+                if trial_overdue(cfg):
+                    overdue = True
+                    child.terminate()
+                    try:
+                        code = child.wait(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        code = child.wait()
+                    break
+        if overdue:
+            trial = read_json(update_file("trial.json"), {})
+            roll_back(trial, "never confirmed (its connection or its update check never worked) though the hub answers")
+            continue
         if code == EXIT_UPDATED:
             log.info("restarting after an update")
             continue

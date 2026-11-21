@@ -28,6 +28,8 @@ machine ──wss /machines/ws──▶ hub ◀──ws /machines/service── 
   and it STAYS stopped, logon included (a `DISABLED` file), until `voice_worker.py start` (`install.ps1 -Start`). From the
   server, revoking the token keeps it out too. `supervise` (what starts at logon) starts `run` again after an update
   (exit 75) or a crash.
+- Pieces are joined like the sentences of one text: the engine's own trailing and leading silences between two pieces
+  (~0.75 s together) are cut to 0.12 s each (the 0.24 s of a sentence pause, measured); nothing else changes.
 - Every piece of a job ends with a `piece {id, i}` marker: the service may hand the pieces left to another source there
   (a machine that became slow), so no sound is heard twice.
 
@@ -56,9 +58,13 @@ must verify with `release_public_key` of its settings, the version must be highe
 each file must match its sha256 and size, and the new program must pass `--self-check` (run with `-B`). Once no job
 runs, the new program is **started for real** (`run --probe`: settings, rendering, connection, hello) and must be
 welcomed by the hub; only then is it installed: the files the release lists, `release.json` last, the previous files
-put back if a copy fails, and the previous version kept in `update/previous`. The new version is **on trial** until it
-has held its connection `update_trial_s` (30 s); if it ends in error twice before that, the supervisor puts the
-previous version back and never installs this one again (`update/refused.json`; a higher version will be). So a signed
+put back if a copy fails, and the previous version kept in `update/previous` (the trial marker is written before the
+first file is replaced). The new version is **on trial** until it has held its connection `update_trial_s` (30 s)
+**and** one of its own update checks has read and verified the published release: a version whose updater is broken
+is never kept. If it ends in error twice before that, or is still unconfirmed after `update_trial_max_s` (30 min) while
+the supervisor (still on the code it started with) reads and verifies the release itself, and has done so long enough
+for the new version to confirm after an outage (`update_trial_grace_s`), the previous version is put back and this one
+is never installed again (`update/refused.json`; a higher version will be). So a signed
 release with a bug can always be replaced from the server. A release that fails its checks or its install is held
 5 min, then 10, 20... up to a day (tried again when its hold ends), while the worker goes on serving. A release read
 while it is being published is tried again within 5 min. The settings file is never part of a release. `ed25519.py` is pure Python (RFC 8032).
