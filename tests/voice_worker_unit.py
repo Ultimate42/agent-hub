@@ -401,6 +401,9 @@ class ConfirmationTests(unittest.TestCase):
         code = open(os.path.join(WORKER_DIR, "voice_worker.py")).read()
         broken = code.replace(*BROKEN_UPDATER, 1)
         self.assertNotEqual(code, broken)
+        # this test's hub never goes away: a short reconnection wait (the grace is derived from it) keeps the test short
+        broken = broken.replace("RECONNECT_MAX_S = 300.0", "RECONNECT_MAX_S = 1.0", 1)
+        self.assertIn("RECONNECT_MAX_S = 1.0", broken)
         with open(os.path.join(self.d, "voice_worker.py"), "w") as f:
             f.write(broken)
         with open(self.trial, "w") as f:
@@ -422,6 +425,40 @@ class ConfirmationTests(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 sup.kill()
                 sup.wait()
+
+
+    def test_grace_includes_the_longest_reconnection_wait(self):
+        # C1: a sound version back from a hub outage may wait up to RECONNECT_MAX_S x (1 + jitter) before it reconnects;
+        # the supervisor must not judge it before that (else it is put back and refused for good)
+        with open(self.trial, "w") as f:
+            json.dump({"version": 2, "failures": 0, "since": time.time() - 10}, f)
+        code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import voice_worker as v\n"
+                "cfg = v.load_config(sys.argv[2]); cfg['_path'] = sys.argv[2]\n"
+                "print(v.trial_overdue(cfg)); time.sleep(2.5); print(v.trial_overdue(cfg))\n"
+                "v._hub_ok_since = time.monotonic() - (v.RECONNECT_MAX_S * (1 + v.RECONNECT_JITTER) + 2 + 1)\n"
+                "print(v.trial_overdue(cfg))\n")
+        r = subprocess.run([sys.executable, "-c", code, self.d, self.cfg], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split(), ["False", "False", "True"],
+                         "not overdue before the reconnection wait, overdue once it is over")
+
+    def test_roll_back_does_nothing_once_the_version_confirmed(self):
+        # C2: the version confirms between the supervisor's decision and its roll back: kept, nothing put back
+        os.makedirs(os.path.join(self.d, "update", "previous"))
+        with open(os.path.join(self.d, "update", "previous", "voice_worker.py"), "w") as f:
+            f.write("# version 1\n")
+        with open(os.path.join(self.d, "update", "previous", "release.json"), "w") as f:
+            json.dump({"version": 1, "files": []}, f)
+        os.remove(self.trial)   # confirmed
+        before = open(os.path.join(self.d, "voice_worker.py")).read()
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import voice_worker as v\n"
+                "print(v.roll_back({'version': 2}, 'never confirmed'))\n")
+        r = subprocess.run([sys.executable, "-c", code, self.d], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "False")
+        self.assertEqual(open(os.path.join(self.d, "voice_worker.py")).read(), before, "nothing put back")
+        self.assertEqual(json.load(open(os.path.join(self.d, "release.json")))["version"], 2)
+        self.assertFalse(os.path.exists(os.path.join(self.d, "update", "refused.json")))
 
 
 class JoinerTests(unittest.TestCase):

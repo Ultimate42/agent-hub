@@ -50,6 +50,8 @@ import phonon_render  # noqa: E402
 
 EXIT_UPDATED = 75
 SELFTEST_TEXT = "Bonjour, ceci est un court essai de la voix, pour vérifier que le rendu reste correct."
+RECONNECT_MAX_S = 300.0  # the wait between two connection attempts doubles from 2 s up to this...
+RECONNECT_JITTER = 0.2   # ...times a factor between 1 - this and 1 + this
 TRIAL_FAILURES = 2  # a new version that fails this many times before it held its connection is replaced by the previous
 DEFAULTS = {
     "hub_url": None, "token": None, "model_dir": None, "voices_dir": None,
@@ -582,7 +584,7 @@ def serve(cfg: dict, stop: threading.Event) -> int:
             status = e.response.status_code
             log.warning("hub refused the connection (HTTP %s%s)", status,
                         ": token unknown or revoked" if status in (401, 403) else "")
-            delay = 300.0 if status in (401, 403) else delay
+            delay = RECONNECT_MAX_S if status in (401, 403) else delay
         except Exception as e:
             log.info("connection to the hub lost or impossible (%s)", type(e).__name__)
         if stop.is_set():
@@ -591,9 +593,9 @@ def serve(cfg: dict, stop: threading.Event) -> int:
             continue
         if time.monotonic() - began > 60:
             delay = 2.0
-        wait = min(delay, 300.0) * (0.8 + 0.4 * random.random())
+        wait = min(delay, RECONNECT_MAX_S) * (1 - RECONNECT_JITTER + 2 * RECONNECT_JITTER * random.random())
         stop.wait(wait)
-        delay = min(delay * 2, 300.0)
+        delay = min(delay * 2, RECONNECT_MAX_S)
     job = worker.job
     if job:  # a computation already started is finished (its connection is gone: nothing more to do)
         job["thread"].join()
@@ -878,12 +880,17 @@ def trial_overdue(cfg: dict) -> bool:
     now = time.monotonic()
     if _hub_ok_since is None:
         _hub_ok_since = now
-    # After an outage the new version gets the time to hold its connection and run one update check
-    grace = (float(cfg["update_trial_s"]) + min(float(cfg["update_check_s"]), 300.0) + float(cfg["update_trial_grace_s"]))
+    # After an outage the new version gets the time to come back (its longest wait between two connection attempts), hold
+    # its connection and run one update check
+    grace = (RECONNECT_MAX_S * (1 + RECONNECT_JITTER) + float(cfg["update_trial_s"])
+             + min(float(cfg["update_check_s"]), 300.0) + float(cfg["update_trial_grace_s"]))
     return now - _hub_ok_since >= grace
 
 
 def roll_back(trial: dict, why: str) -> bool:
+    if not os.path.exists(update_file("trial.json")):  # confirmed meanwhile: it is kept, nothing to put back
+        log.info("version %s confirmed before its roll back: kept", trial.get("version"))
+        return False
     previous = update_file("previous")
     if not os.path.isfile(os.path.join(previous, "voice_worker.py")):
         log.warning("version %s fails at start and no previous version is kept", trial.get("version"))
