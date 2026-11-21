@@ -258,6 +258,51 @@ describe('WebSocket routing and machines', () => {
     await pc.ws.closed; await svc.ws.closed;
   });
 
+  test('no frame, whatever its shape, from a machine or the service stops the hub', async () => {
+    let uncaught = null;
+    const onUncaught = (e) => { uncaught = e; };
+    process.on('uncaughtException', onUncaught);
+    try {
+      const svc = await open('/machines/service', SERVICE_TOKEN);
+      await svc.ws.next((m) => m.t === 'machines');
+      const pc = await open('/machines/ws', MACHINE_TOKEN);
+      await pc.ws.next((m) => m.t === 'welcome');
+      svc.ws.send(JSON.stringify({ t: 'speak', machine: 'old-pc', id: 'j9-1', texts: ['x'] }));
+      await pc.ws.next((m) => m.t === 'speak');
+      const trap = { valueOf: 1, toString: 1 };
+      const deep = '['.repeat(100000) + ']'.repeat(100000);
+      const frames = [
+        { t: 'hb', at: trap }, { t: 'hb', at: [1] }, { t: 'hb', at: 'x' }, { t: 'hb', at: 1e308 }, { t: 'hb', at: null },
+        { t: 'done', id: trap }, { t: 'error', id: 'j9-1', kind: trap }, { t: 'error', id: trap, kind: trap },
+        { t: 'hello', version: trap, rendering: trap, threads: [trap], platform: { toString: 'x' } },
+        { t: 'state', loaded: trap, selftest: trap, stopping: trap }, { t: 'pong', n: trap },
+        { t: trap }, { t: ['hb'] }, { t: 'hb', __proto__: { at: 1 } }, { toString: 1 }, [1, 2], 'text', 42, null, true,
+        { t: 'x'.repeat(200000) }, { t: 'done', id: 'x'.repeat(200000) }
+      ];
+      for (const f of frames) pc.ws.send(JSON.stringify(f));
+      for (const raw of ['{', '{"t":', 'null', '"', '\u0000', deep.slice(0, 250000), '{"t":"hb","at":' + '9'.repeat(1000) + '}']) pc.ws.send(raw);
+      for (const b of [Buffer.alloc(0), Buffer.from([255]), Buffer.from([0]), Buffer.from([10, 1, 2]), crypto.randomBytes(200000)]) pc.ws.send(b);
+      // the same from the service
+      for (const f of [...frames, { t: 'speak', machine: 'old-pc', id: trap }, { t: 'cancel', machine: 'old-pc', id: trap },
+        { t: 'speak', machine: trap }, { t: 'ping', machine: 'nobody', id: trap }, { t: 'ping', machine: 'x'.repeat(100000), id: 'y' }]) svc.ws.send(JSON.stringify(f));
+      for (const raw of ['{', deep.slice(0, 250000)]) svc.ws.send(raw);
+      svc.ws.send(crypto.randomBytes(1000));
+      await wait(500);
+      assert.strictEqual(uncaught, null, 'nothing escaped');
+      // the hub still answers: presence, a frame relayed both ways, a new connection
+      assert.strictEqual(machines.presence().machines.find((m) => m.name === 'old-pc').connected, true);
+      pc.ws.send(JSON.stringify({ t: 'state', loaded: true }));
+      await svc.ws.next((m) => m.t === 'state' && m.loaded === true);
+      svc.ws.send(JSON.stringify({ t: 'ping', machine: 'old-pc', n: 1 }));
+      await pc.ws.next((m) => m.t === 'ping');
+      const room = await open('/ws?token=x');
+      assert.strictEqual(room.status, 101);
+      room.ws.close();
+      pc.ws.close(); svc.ws.close();
+      await pc.ws.closed; await svc.ws.closed;
+    } finally { process.off('uncaughtException', onUncaught); }
+  });
+
   test('presence lists known machines that are off, and logs no frame content', async () => {
     const lines = [];
     const spy = { info: (m, d) => lines.push(JSON.stringify([m, d])), warn: (m, d) => lines.push(JSON.stringify([m, d])), error() {}, debug() {} };

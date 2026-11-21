@@ -28,7 +28,9 @@ import { parseTokenSpec } from '../config.js';
 import { logger } from '../utils/logger.js';
 
 const NAME_RE = /^[\w.-]{1,32}$/;
-const FROM_MACHINE = new Set(['hello', 'state', 'done', 'error', 'pong']);   // what a machine may send to the service
+/** A short printable id (string or finite number), else null: never String() on an object a peer chose. */
+const idOf = (v, max = 64) => (typeof v === 'string' ? v.slice(0, max) : (typeof v === 'number' && Number.isFinite(v) ? String(v) : null));
+const FROM_MACHINE = new Set(['hello', 'state', 'piece', 'done', 'error', 'pong']);   // what a machine may send to the service
 const sha256 = (text) => crypto.createHash('sha256').update(text, 'utf8').digest();
 
 /**
@@ -44,7 +46,7 @@ export function parseMachinesFile(text) {
   if (!entries) return { machines, problems: ['machines file: expected {"machines": {"<name>": {...}}}'] };
   for (const [name, e] of Object.entries(entries)) {
     if (!NAME_RE.test(name)) { problems.push('machines file: a name must be 1 to 32 letters, digits, ".", "_" or "-" (entry ignored)'); continue; }
-    const hex = String(e?.token_sha256 || '');
+    const hex = typeof e?.token_sha256 === 'string' ? e.token_sha256 : '';
     if (!/^[0-9a-f]{64}$/i.test(hex)) { problems.push(`machines file: ${name}: token_sha256 must be 64 hexadecimal characters (ignored)`); continue; }
     machines.set(name, { digest: Buffer.from(hex, 'hex'), revoked: e.revoked === true });
   }
@@ -170,27 +172,33 @@ export function createMachines(options = {}) {
     seen.set(who.name, s);
     log.info('Machine connected', { machine: who.name });
     ws.on('pong', () => { m.alive = true; });
+    // No frame, whatever its shape, may stop the hub: anything unexpected is dropped (its error kind logged, never its content)
     ws.on('message', (data, isBinary) => {
+      try { fromMachine(m, s, data, isBinary); } catch (err) { log.warn('Machine frame ignored', { machine: m.name, error: err?.name || 'error' }); }
+    });
+    function fromMachine(m, s, data, isBinary) {
       m.alive = true;
       s.last_seen = new Date().toISOString();
       if (isBinary) return relayAudio(m, data);
       let msg;
       try { msg = JSON.parse(data.toString()); } catch { return; }
-      if (!msg || typeof msg !== 'object' || typeof msg.t !== 'string') return;
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg) || typeof msg.t !== 'string') return;
       if (msg.t === 'hb') {   // the hub's own heartbeat: round trip hub <-> machine
-        const sent = Number(msg.at);
-        if (Number.isFinite(sent)) { m.rtt.push(Date.now() - sent); if (m.rtt.length > 100) m.rtt.shift(); }
+        const sent = msg.at;
+        if (typeof sent === 'number' && Number.isFinite(sent) && Math.abs(Date.now() - sent) < 3600000) {
+          m.rtt.push(Date.now() - sent); if (m.rtt.length > 100) m.rtt.shift();
+        }
         return;
       }
       if (!FROM_MACHINE.has(msg.t)) return;   // a machine cannot speak for the hub (link_down, machines, machine_up...)
       if (msg.t === 'hello') m.hello = { version: msg.version ?? null, rendering: msg.rendering ?? null, threads: msg.threads ?? null, priority: msg.priority ?? null, platform: msg.platform ?? null };
       if (msg.t === 'hello' || msg.t === 'state') m.state = { loaded: !!msg.loaded, selftest: msg.selftest ?? null, stopping: !!msg.stopping, at: new Date().toISOString() };
-      if ((msg.t === 'done' || msg.t === 'error') && m.job === msg.id) {
-        log.info('Machine job ended', { machine: m.name, job: String(msg.id).slice(0, 40), ok: msg.t === 'done', kind: msg.t === 'error' ? String(msg.kind || '').slice(0, 40) : undefined, ms: Date.now() - m.jobSince });
+      if ((msg.t === 'done' || msg.t === 'error') && m.job !== null && m.job === idOf(msg.id)) {
+        log.info('Machine job ended', { machine: m.name, job: m.job.slice(0, 40), ok: msg.t === 'done', kind: msg.t === 'error' ? (idOf(msg.kind, 40) ?? undefined) : undefined, ms: Date.now() - m.jobSince });
         m.job = null; m.jobSince = null;
       }
       toService({ ...msg, machine: m.name });
-    });
+    }
     ws.on('close', (code) => {
       if (live.get(m.name) === m) live.delete(m.name);
       s.disconnects += 1;
@@ -250,22 +258,27 @@ export function createMachines(options = {}) {
     serviceSince = new Date().toISOString();
     log.info('Machine service connected');
     ws.on('message', (data, isBinary) => {
+      try { fromService(data, isBinary); } catch (err) { log.warn('Machine service frame ignored', { error: err?.name || 'error' }); }
+    });
+    function fromService(data, isBinary) {
       if (isBinary) return;
       let msg;
       try { msg = JSON.parse(data.toString()); } catch { return; }
-      if (!msg || typeof msg !== 'object' || typeof msg.t !== 'string' || typeof msg.machine !== 'string') return;
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg) || typeof msg.t !== 'string' || typeof msg.machine !== 'string') return;
+      const id = idOf(msg.id);
       const m = live.get(msg.machine);
-      if (!m) { toService({ t: 'machine_down', machine: msg.machine, ...(msg.id ? { id: msg.id } : {}), code: 0 }); return; }
+      if (!m) { toService({ t: 'machine_down', machine: msg.machine.slice(0, 64), ...(id ? { id } : {}), code: 0 }); return; }
       const { machine, ...out } = msg;
       if (out.t === 'speak') {
-        m.job = out.id; m.jobSince = Date.now(); m.jobs += 1;
-        log.info('Machine job sent', { machine: m.name, job: String(out.id).slice(0, 40), pieces: Array.isArray(out.texts) ? out.texts.length : 0 });
-      } else if (out.t === 'cancel' && m.job === out.id) {
-        log.info('Machine job cancelled', { machine: m.name, job: String(out.id).slice(0, 40) });
+        if (!id) return;   // a job without a usable id could never be ended
+        m.job = id; m.jobSince = Date.now(); m.jobs += 1;
+        log.info('Machine job sent', { machine: m.name, job: id.slice(0, 40), pieces: Array.isArray(out.texts) ? out.texts.length : 0 });
+      } else if (out.t === 'cancel' && id && m.job === id) {
+        log.info('Machine job cancelled', { machine: m.name, job: id.slice(0, 40) });
         m.job = null; m.jobSince = null;
       }
       toMachine(m, out);
-    });
+    }
     ws.on('close', () => {
       if (serviceWs === ws) {
         serviceWs = null;

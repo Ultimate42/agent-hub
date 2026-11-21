@@ -200,6 +200,15 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(delays[:3], [300.0, 600.0, 1200.0])
         self.assertEqual(delays[-1], 86400.0)
 
+    def test_a_version_rolled_back_is_never_installed_again(self):
+        os.makedirs(os.path.join(self.install, "update"), exist_ok=True)
+        with open(os.path.join(self.install, "update", "refused.json"), "w") as f:
+            json.dump([3], f)
+        self.publish(3)
+        self.assertIsNone(self.result()["staged"])
+        self.publish(4)
+        self.assertEqual(self.result()["version"], 4)
+
     def test_a_release_signed_by_another_key_is_refused(self):
         self.publish(3, secret=OTHER_SECRET)
         self.assertIsNone(self.result()["staged"])
@@ -220,6 +229,82 @@ class UpdateTests(unittest.TestCase):
         self.hub.files = {"voice_worker.py": broken}
         self.hub.published = signed(3, [entry("voice_worker.py", broken)])
         self.assertIsNone(self.result()["staged"])
+
+
+class TrialTests(unittest.TestCase):
+    """A new version is on trial until it held its connection; failing at start twice puts the previous one back."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="voice-worker-trial-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for n in ("voice_worker.py", "phonon_render.py", "ed25519.py"):
+            shutil.copy(os.path.join(WORKER_DIR, n), self.d)
+        self.cfg = os.path.join(self.d, "voice-worker.json")
+        with open(self.cfg, "w") as f:
+            json.dump({"hub_url": "ws://127.0.0.1:9/machines/ws", "token": "t" * 30, "model_dir": self.d,
+                       "voices_dir": self.d, "update_trial_s": 30}, f)
+
+    def py(self, code):
+        r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import voice_worker as v\n" + code,
+                            self.d], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_two_failures_at_start_put_the_previous_version_back_and_refuse_this_one(self):
+        os.makedirs(os.path.join(self.d, "update", "previous"))
+        with open(os.path.join(self.d, "update", "previous", "voice_worker.py"), "w") as f:
+            f.write("# version 3\n")
+        with open(os.path.join(self.d, "update", "previous", "release.json"), "w") as f:
+            json.dump({"version": 3, "files": []}, f)
+        with open(os.path.join(self.d, "release.json"), "w") as f:
+            json.dump({"version": 4, "files": []}, f)
+        with open(os.path.join(self.d, "update", "trial.json"), "w") as f:
+            json.dump({"version": 4, "failures": 0}, f)
+        self.assertEqual(self.py("print(v.roll_back_if_failing())"), "False")   # one failure: tried again
+        self.assertEqual(json.load(open(os.path.join(self.d, "update", "trial.json")))["failures"], 1)
+        self.assertEqual(self.py("print(v.roll_back_if_failing())"), "True")    # second: rolled back
+        self.assertEqual(open(os.path.join(self.d, "voice_worker.py")).read(), "# version 3\n")
+        self.assertEqual(json.load(open(os.path.join(self.d, "release.json")))["version"], 3)
+        self.assertEqual(json.load(open(os.path.join(self.d, "update", "refused.json"))), [4])
+        self.assertFalse(os.path.exists(os.path.join(self.d, "update", "trial.json")))
+
+    def test_no_trial_no_roll_back_and_confirmation_ends_the_trial(self):
+        self.assertEqual(self.py("print(v.roll_back_if_failing())"), "False")
+        os.makedirs(os.path.join(self.d, "update"))
+        with open(os.path.join(self.d, "update", "trial.json"), "w") as f:
+            json.dump({"version": 4, "failures": 1}, f)
+        self.py("v.confirm_trial()")
+        self.assertFalse(os.path.exists(os.path.join(self.d, "update", "trial.json")))
+
+    def test_a_version_that_does_not_start_fails_its_probe(self):
+        staging = os.path.join(self.d, "update", "5")
+        os.makedirs(staging)
+        for n in ("phonon_render.py", "ed25519.py"):
+            shutil.copy(os.path.join(WORKER_DIR, n), staging)
+        src = open(os.path.join(WORKER_DIR, "voice_worker.py")).read()
+        broken = src.replace("    worker = Worker(cfg, threading.Event())\n", "    raise RuntimeError('a bug')\n", 1)
+        self.assertNotEqual(src, broken)
+        with open(os.path.join(staging, "voice_worker.py"), "w") as f:
+            f.write(broken)
+        out = self.py("import threading\ncfg = v.load_config(sys.argv[1] + '/voice-worker.json'); cfg['_path'] = sys.argv[1] + '/voice-worker.json'\n"
+                      "print(v.Updater(cfg, None, threading.Event()).probe(sys.argv[1] + '/update/5', {'version': 5}))")
+        self.assertEqual(out, "False")
+        # a version that starts but cannot reach any hub fails too (nothing listens on port 9)
+        shutil.copy(os.path.join(WORKER_DIR, "voice_worker.py"), staging)
+        out = self.py("import threading\ncfg = v.load_config(sys.argv[1] + '/voice-worker.json'); cfg['_path'] = sys.argv[1] + '/voice-worker.json'\n"
+                      "print(v.Updater(cfg, None, threading.Event()).probe(sys.argv[1] + '/update/5', {'version': 5}))")
+        self.assertEqual(out, "False")
+
+    def test_stop_holds_across_logons_until_start(self):
+        run = lambda *a: subprocess.run([sys.executable, os.path.join(self.d, "voice_worker.py"), *a, "--config", self.cfg],
+                                        capture_output=True, text=True, timeout=60)
+        self.assertEqual(run("stop").returncode, 0)
+        self.assertTrue(os.path.exists(os.path.join(self.d, "DISABLED")))
+        r = run("supervise")   # what the logon starts
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("stopped on request", open(os.path.join(self.d, "logs", "supervisor.log")).read())
+        self.assertEqual(run("start").returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(self.d, "DISABLED")))
 
 
 class SettingsTests(unittest.TestCase):

@@ -16,8 +16,9 @@ applications redirect):
      the user's Startup folder; then starts it NOW THROUGH THAT SAME PATH (the task scheduler, not the application that
      runs this script, which may redirect AppData), and checks in the program's own log that it started: the install
      fails, saying why, if it did not.
-  -Stop asks the worker to end (a computation already started is finished first); -Uninstall also removes the logon
-  start (the folder is kept; delete it by hand to remove everything).
+  -Stop asks the worker to end (a computation already started is finished first) and to STAY stopped, logon included,
+  until -Start; -Start allows it again and starts it through the task; -Uninstall also removes the logon start (the
+  folder is kept; delete it by hand to remove everything).
 #>
 param(
   [string]$HubUrl,
@@ -27,6 +28,7 @@ param(
   [string]$Python = 'py -3.12',
   [int]$Threads = 2,
   [switch]$Stop,
+  [switch]$Start,
   [switch]$Uninstall
 )
 $ErrorActionPreference = 'Stop'
@@ -40,8 +42,14 @@ $Config = Join-Path $Dir 'voice-worker.json'
 
 function Say($text) { Write-Host "[voice-worker] $text" }
 
+if ($Start) {
+  & $Py $Worker start | Out-Null
+  try { Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop; Say 'allowed again and started by the scheduled task' }
+  catch { Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$StartupLink`""; Say 'allowed again and started by the Startup shortcut' }
+  exit 0
+}
 if ($Stop -or $Uninstall) {
-  if (Test-Path $Worker) { & $Py $Worker stop | Out-Null; Say 'asked to stop' }
+  if (Test-Path $Worker) { & $Py $Worker stop | Out-Null; Say 'asked to stop; stays stopped until install.ps1 -Start' }
   if ($Uninstall) {
     try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop; Say 'scheduled task removed' } catch { }
     if (Test-Path $StartupLink) { Remove-Item $StartupLink -Force; Say 'Startup shortcut removed' }
@@ -86,8 +94,13 @@ if (Test-Path $lic) { Copy-Item $lic $models -Force }
 Say "weights copied to $models"
 
 # 4. Settings (the token is made here and never leaves this machine; only its fingerprint is shown)
+# A file of the script runs under no release number: the next signed release (whatever its number) replaces it
+Remove-Item (Join-Path $Dir 'release.json') -ErrorAction SilentlyContinue
 if (Test-Path $Config) {
-  Say 'settings kept (already there)'
+  Say 'settings kept (already there): token unchanged'
+  $old = Get-Content $Config -Raw | ConvertFrom-Json
+  if ($old.hub_url -ne $HubUrl) { Say "warning: the kept settings use hub_url $($old.hub_url), not $HubUrl (edit voice-worker.json or delete it to start again)" }
+  if ($old.release_public_key -ne $ReleaseKey) { Say 'warning: the kept settings use another release_public_key than -ReleaseKey' }
 } else {
   $token = (& $Py -c "import secrets; print(secrets.token_urlsafe(32))").Trim()
   $settings = [ordered]@{
@@ -114,12 +127,14 @@ if (Test-Path $supLog) {
   $until = (Get-Date).AddSeconds(90)
   while ((Test-Path (Join-Path $Dir 'STOP')) -and (Get-Date) -lt $until) { Start-Sleep -Seconds 2 }
 }
+& $Py $Worker start | Out-Null   # an install means: run (a stop asked before is lifted)
 
 # 5. Start at logon, then now
 $how = $null
 try {
   $action = New-ScheduledTaskAction -Execute $Pyw -Argument "`"$Worker`" supervise" -WorkingDirectory $Dir
-  $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+  # The account as Windows names it (local, domain or Entra ID), not rebuilt from environment variables
+  $trigger = New-ScheduledTaskTrigger -AtLogOn -User ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)
   $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
   Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $set -Force -ErrorAction Stop | Out-Null
   $how = 'scheduled task'
@@ -159,6 +174,6 @@ Say "token fingerprint for the hub's admin: $fingerprint"
 Say "logs: $(Join-Path $Dir 'logs')"
 if (-not $started) {
   $tail = if (Test-Path $supLog) { (Get-Content $supLog -Tail 5) -join ' | ' } else { 'no supervisor log' }
-  throw "the program did not start outside this application within 60 s (LastTaskResult $result; supervisor: $tail)"
+  throw "the program did not start outside this application within 60 s (LastTaskResult $result; supervisor: $tail). If Python lives under LOCALAPPDATA ($base), install again with -Python <path to a python.exe visible outside this application>"
 }
 Say 'started and running (checked in its log)'

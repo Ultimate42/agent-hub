@@ -4,9 +4,13 @@
     python voice_worker.py supervise   what the machine starts at logon: runs `run`, starts it again after an update
                                        (exit 75) or a crash (with a growing delay), ends on the STOP file
     python voice_worker.py run         the worker itself
-    python voice_worker.py stop        asks both to end (a computation already started is finished first)
+    python voice_worker.py stop        asks both to end (a computation already started is finished first) and to STAY
+                                       stopped, logon included, until `start` (a DISABLED file in its folder)
+    python voice_worker.py start       allows it to run again (removes DISABLED); the logon task or `supervise` starts it
     python voice_worker.py fingerprint prints sha256:<hex> of the token in the settings (to give to the hub's admin)
-    python voice_worker.py --self-check  imports and settings only (used on a downloaded release before installing it)
+    python voice_worker.py --self-check  imports and settings only (first check of a downloaded release)
+    python voice_worker.py run --probe   starts for real, connects to the hub, waits for its welcome, exits 0 (second
+                                       check of a downloaded release, before it replaces anything)
 
 The connection to the hub (`hub_url`, e.g. wss://hub.example.com/machines/ws) carries `Authorization: Bearer <token>`.
 It is the machine's presence: connected = on and available. Orders (JSON): speak {id, texts, voice, rate}, cancel {id},
@@ -46,11 +50,13 @@ import phonon_render  # noqa: E402
 
 EXIT_UPDATED = 75
 SELFTEST_TEXT = "Bonjour, ceci est un court essai de la voix, pour vérifier que le rendu reste correct."
+TRIAL_FAILURES = 2  # a new version that fails this many times before it held its connection is replaced by the previous
 DEFAULTS = {
     "hub_url": None, "token": None, "model_dir": None, "voices_dir": None,
     "quant": "q8_0", "lang": "fr", "rewrites": "all",
     "threads": 2, "priority": "idle",          # idle | below_normal | normal
     "idle_unload_s": 600, "update_check_s": 3600,
+    "update_trial_s": 30,                      # a new version is kept once connected to the hub this long
     "release_public_key": None,                # base64 of the 32-byte Ed25519 public key of the publishing server
     "log_dir": None,                           # default: <install>/logs
     "selftest_voice": None,                    # default: the first voice file of voices_dir
@@ -120,6 +126,41 @@ def installed_version() -> int:
 
 def stop_file() -> str:
     return os.path.join(HERE, "STOP")
+
+
+def disabled_file() -> str:
+    return os.path.join(HERE, "DISABLED")
+
+
+def update_file(name: str) -> str:
+    return os.path.join(HERE, "update", name)
+
+
+def read_json(path: str, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path: str, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def confirm_trial():
+    """The version installed last held its connection: it is kept (the previous one stays in update/previous)."""
+    trial = read_json(update_file("trial.json"), None)
+    if trial is not None:
+        try:
+            os.remove(update_file("trial.json"))
+            log.info("version %s confirmed", trial.get("version"))
+        except OSError:
+            pass
 
 
 def http_base(hub_url: str) -> str:
@@ -260,10 +301,13 @@ class Worker:
             pass
 
     # the session
-    def session(self, ws):
+    def session(self, ws, probe: bool = False) -> bool:
+        """Serve one connection. probe: return True as soon as the hub has welcomed this program (nothing else)."""
         self.ws = ws
         self.hello()
         next_unload_check = time.monotonic()
+        connected_at = time.monotonic()
+        confirmed = False
         try:
             told_stopping = False
             while True:
@@ -280,10 +324,21 @@ class Worker:
                     raw = None
                 if raw is not None and not isinstance(raw, bytes):
                     try:
-                        self.handle(json.loads(raw))
-                    except (ValueError, TypeError):
-                        log.warning("unreadable order ignored")
+                        msg = json.loads(raw)
+                        if probe and isinstance(msg, dict) and msg.get("t") == "welcome":
+                            return True
+                        if isinstance(msg, dict):
+                            self.handle(msg)
+                    except Gone:
+                        raise
+                    except Exception as e:  # an order of an unexpected shape never ends the program
+                        log.warning("unreadable order ignored (%s)", type(e).__name__)
                 now = time.monotonic()
+                if probe and now - connected_at > 15:
+                    return False
+                if not confirmed and now - connected_at >= float(self.cfg["update_trial_s"]):
+                    confirmed = True
+                    confirm_trial()
                 if now >= next_unload_check:
                     next_unload_check = now + 5
                     if (self.engine.loaded and self.job is None and self.loading is None
@@ -363,7 +418,7 @@ class Worker:
         try:
             if not self.engine.loaded:
                 self.engine.load()  # under the engine's lock: waits for a load already under way
-            for text in texts:
+            for index, text in enumerate(texts):
                 with phonon_render.stream(self.engine.tts, text, voice) as s:
                     for chunk in s:
                         if job["cancel"].is_set():
@@ -376,6 +431,8 @@ class Worker:
                 if job["cancel"].is_set():
                     outcome = "cancelled"
                     break
+                # end of a piece: the service may hand what is left to another source here (no sound twice)
+                self.send_json({"t": "piece", "id": job["id"], "i": index})
             compute = time.monotonic() - t0
             if outcome == "done":
                 audio_s = samples / 24000
@@ -398,10 +455,31 @@ class Worker:
             self.send_state()
 
 
+def _connect(cfg: dict):
+    from websockets.sync.client import connect
+
+    return connect(cfg["hub_url"], additional_headers={"Authorization": f"Bearer {cfg['token']}"}, open_timeout=15,
+                   max_size=1 << 20, ping_interval=20, ping_timeout=20, compression=None, user_agent_header="voice-worker")
+
+
+def probe(cfg: dict) -> int:
+    """`run --probe`: the real start (settings, rendering, connection, hello) up to the hub's welcome. 0 = it works."""
+    worker = Worker(cfg, threading.Event())
+    for attempt in range(3):
+        try:
+            with _connect(cfg) as ws:
+                if worker.session(ws, probe=True):
+                    log.info("probe: version %s started and was welcomed by the hub", worker.version)
+                    return 0
+        except Exception as e:
+            log.info("probe: connection failed (%s)", type(e).__name__)
+        time.sleep(3)
+    return 4
+
+
 def serve(cfg: dict, stop: threading.Event) -> int:
     """Connect, serve, reconnect; returns EXIT_UPDATED after installing a release, 0 when asked to stop."""
     from websockets.exceptions import InvalidStatus
-    from websockets.sync.client import connect
 
     worker = Worker(cfg, stop)
     updater = Updater(cfg, worker, stop)
@@ -414,15 +492,13 @@ def serve(cfg: dict, stop: threading.Event) -> int:
             if worker.job is not None:
                 worker.job["thread"].join()
             staging, release = worker.pending_update
-            if updater.install(staging, release):
+            if updater.probe(staging, release) and updater.install(staging, release):
                 return EXIT_UPDATED
             updater.failed(release["version"])  # tried again later, with a growing delay; meanwhile it serves
             worker.pending_update = None
         began = time.monotonic()
         try:
-            with connect(cfg["hub_url"], additional_headers={"Authorization": f"Bearer {cfg['token']}"},
-                         open_timeout=15, max_size=1 << 20, ping_interval=20, ping_timeout=20, compression=None,
-                         user_agent_header="voice-worker") as ws:
+            with _connect(cfg) as ws:
                 log.info("connected to the hub")
                 delay = 2.0
                 worker.session(ws)
@@ -488,6 +564,8 @@ class Updater(threading.Thread):
             except Exception as e:  # hub unreachable, token not added yet, release read mid-publication: sooner
                 log.warning("update check failed (%s)", type(e).__name__)
                 wait = min(wait, 300.0)
+            if self.held:  # a held version is tried again when its hold ends, not at the next hourly check
+                wait = min(wait, max(5.0, min(t for t, _ in self.held.values()) - time.monotonic()))
             self.stop.wait(wait)
 
     def _get(self, path: str) -> bytes:
@@ -511,6 +589,8 @@ class Updater(threading.Thread):
         held = self.held.get(release["version"])
         if held and time.monotonic() < held[0]:
             return None
+        if release["version"] in read_json(update_file("refused.json"), []):
+            return None  # it was installed and failed at start: only a higher version is tried
         staging = os.path.join(HERE, "update", str(release["version"]))
         shutil.rmtree(staging, ignore_errors=True)
         os.makedirs(staging)
@@ -535,6 +615,20 @@ class Updater(threading.Thread):
         log.info("update %s verified, installed once idle", release["version"])
         return staging, release
 
+    def probe(self, staging: str, release: dict) -> bool:
+        """The staged program starts for real and is welcomed by the hub (this program is disconnected meanwhile)."""
+        try:
+            r = subprocess.run([sys.executable, "-B", os.path.join(staging, "voice_worker.py"), "run", "--probe",
+                                "--config", self.cfg["_path"]], cwd=staging, capture_output=True, timeout=120,
+                               env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+            code = r.returncode
+        except subprocess.TimeoutExpired:
+            code = "timeout"
+        if code != 0:
+            log.warning("update %s refused: it did not start and reach the hub (exit %s)", release["version"], code)
+            return False
+        return True
+
     def install(self, staging: str, release: dict) -> bool:
         """Put the files of the signed release in place, release.json last (the installed version changes only once
         every file is there). Only the files the release lists: nothing else from the staging folder. A failure puts
@@ -545,10 +639,11 @@ class Updater(threading.Thread):
         try:
             shutil.rmtree(backup, ignore_errors=True)
             os.makedirs(backup)
+            for name in [*names, "release.json"]:  # the previous version, whole: what a roll back puts back
+                if os.path.exists(os.path.join(HERE, name)):
+                    shutil.copy2(os.path.join(HERE, name), os.path.join(backup, name))
             for name in names:
                 dst = os.path.join(HERE, name)
-                if os.path.exists(dst):
-                    shutil.copy2(dst, os.path.join(backup, name))
                 os.replace(os.path.join(staging, name), dst)
                 replaced.append(name)
             os.replace(os.path.join(staging, "release.json"), os.path.join(HERE, "release.json"))
@@ -564,8 +659,9 @@ class Updater(threading.Thread):
             log.warning("update %s not installed (%s): previous files kept", release["version"], type(e).__name__)
             return False
         shutil.rmtree(staging, ignore_errors=True)
-        shutil.rmtree(backup, ignore_errors=True)
-        log.info("update installed: version %s", installed_version())
+        # On trial until it held its connection `update_trial_s`; the supervisor puts update/previous back if it fails
+        write_json(update_file("trial.json"), {"version": release["version"], "failures": 0})
+        log.info("update installed: version %s (on trial)", installed_version())
         return True
 
 
@@ -660,6 +756,30 @@ def _single_instance(path: str):
     return f
 
 
+def roll_back_if_failing() -> bool:
+    """The version on trial ended in error before holding its connection: after TRIAL_FAILURES such ends, the previous
+    version is put back and this one is never installed again (a higher version will be). True if it rolled back."""
+    trial = read_json(update_file("trial.json"), None)
+    if not isinstance(trial, dict):
+        return False
+    trial["failures"] = int(trial.get("failures", 0)) + 1
+    if trial["failures"] < TRIAL_FAILURES:
+        write_json(update_file("trial.json"), trial)
+        return False
+    previous = update_file("previous")
+    if not os.path.isfile(os.path.join(previous, "voice_worker.py")):
+        log.warning("version %s fails at start and no previous version is kept", trial.get("version"))
+        return False
+    for name in os.listdir(previous):
+        shutil.copy2(os.path.join(previous, name), os.path.join(HERE, name))
+    refused = read_json(update_file("refused.json"), [])
+    write_json(update_file("refused.json"), sorted(set(refused) | {trial.get("version")}))
+    os.remove(update_file("trial.json"))
+    log.warning("version %s failed %d times at start: version %s put back", trial.get("version"), trial["failures"],
+                installed_version())
+    return True
+
+
 def supervise(cfg: dict) -> int:
     setup_logs(cfg, "supervisor")
     lock = _single_instance(os.path.join(HERE, "supervisor.lock"))
@@ -668,9 +788,11 @@ def supervise(cfg: dict) -> int:
         return 0
     delay = 10.0
     flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
-    if os.path.exists(stop_file()):  # left by a `stop` while nothing ran: it was not meant for this start
+    if os.path.exists(disabled_file()):
+        log.info("not started: stopped on request (voice_worker.py start, or install.ps1 -Start, allows it again)")
+        return 0
+    if os.path.exists(stop_file()):  # a transient STOP left while nothing ran: it was not meant for this start
         os.remove(stop_file())
-        log.info("old STOP file removed")
     while True:
         if os.path.exists(stop_file()):
             os.remove(stop_file())
@@ -684,6 +806,8 @@ def supervise(cfg: dict) -> int:
             continue
         if os.path.exists(stop_file()):
             continue
+        if code != 0 and roll_back_if_failing():
+            continue
         if time.monotonic() - began > 300:
             delay = 10.0
         log.warning("worker ended (exit %s): started again in %.0f s", code, delay)
@@ -695,14 +819,21 @@ def supervise(cfg: dict) -> int:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Voice worker of a machine (see the module documentation)")
-    ap.add_argument("command", nargs="?", default="run", choices=["run", "supervise", "stop", "fingerprint"])
+    ap.add_argument("command", nargs="?", default="run", choices=["run", "supervise", "stop", "start", "fingerprint"])
     ap.add_argument("--config")
     ap.add_argument("--self-check", action="store_true")
+    ap.add_argument("--probe", action="store_true")
     a = ap.parse_args(argv)
     path = config_path(a.config)
     if a.command == "stop":
+        open(disabled_file(), "w").close()
         open(stop_file(), "w").close()
-        print("asked to stop (a computation already started is finished first)")
+        print("asked to stop, and to stay stopped until `start` (a computation already started is finished first)")
+        return 0
+    if a.command == "start":
+        if os.path.exists(disabled_file()):
+            os.remove(disabled_file())
+        print("allowed to run again (started at the next logon, or now by the scheduled task)")
         return 0
     try:
         cfg = load_config(path)
@@ -719,6 +850,14 @@ def main(argv=None) -> int:
     if a.command == "fingerprint":
         print(token_fingerprint(cfg["token"]))
         return 0
+    if a.probe:
+        cfg["log_dir"] = os.path.join(HERE, "logs")  # the staging folder's: nothing mixed with the running version
+        setup_logs(cfg, "probe")
+        try:
+            return probe(cfg)
+        except Exception as e:
+            log.warning("probe: failed (%s)", type(e).__name__)
+            return 3
     return supervise(cfg) if a.command == "supervise" else run(cfg)
 
 
