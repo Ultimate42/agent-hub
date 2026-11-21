@@ -226,7 +226,7 @@ class Worker:
         self.job = None              # {"id", "cancel": Event, "thread"}
         self.loading = None          # thread loading the model
         self.last_work = time.monotonic()
-        self.pending_update = None   # folder of a verified release, installed once idle
+        self.pending_update = None   # (folder, release) of a verified release, installed once idle
         self.version = installed_version()
         self.rendering = self.engine.rendering()
 
@@ -362,9 +362,7 @@ class Worker:
         chars = sum(len(t) for t in texts)
         try:
             if not self.engine.loaded:
-                if self.loading is not None:
-                    self.loading.join()
-                self.engine.load()
+                self.engine.load()  # under the engine's lock: waits for a load already under way
             for text in texts:
                 with phonon_render.stream(self.engine.tts, text, voice) as s:
                     for chunk in s:
@@ -413,7 +411,13 @@ def serve(cfg: dict, stop: threading.Event) -> int:
     delay = 2.0
     while not stop.is_set():
         if worker.pending_update:
-            break
+            if worker.job is not None:
+                worker.job["thread"].join()
+            staging, release = worker.pending_update
+            if updater.install(staging, release):
+                return EXIT_UPDATED
+            updater.failed(release["version"])  # tried again later, with a growing delay; meanwhile it serves
+            worker.pending_update = None
         began = time.monotonic()
         try:
             with connect(cfg["hub_url"], additional_headers={"Authorization": f"Bearer {cfg['token']}"},
@@ -429,8 +433,10 @@ def serve(cfg: dict, stop: threading.Event) -> int:
             delay = 300.0 if status in (401, 403) else delay
         except Exception as e:
             log.info("connection to the hub lost or impossible (%s)", type(e).__name__)
-        if stop.is_set() or worker.pending_update:
+        if stop.is_set():
             break
+        if worker.pending_update:
+            continue
         if time.monotonic() - began > 60:
             delay = 2.0
         wait = min(delay, 300.0) * (0.8 + 0.4 * random.random())
@@ -439,9 +445,6 @@ def serve(cfg: dict, stop: threading.Event) -> int:
     job = worker.job
     if job:  # a computation already started is finished (its connection is gone: nothing more to do)
         job["thread"].join()
-    if worker.pending_update and not stop.is_set():
-        if updater.install(worker.pending_update):
-            return EXIT_UPDATED
     log.info("worker stopped")
     return 0
 
@@ -458,20 +461,31 @@ class Updater(threading.Thread):
     def __init__(self, cfg: dict, worker: Worker, stop: threading.Event):
         super().__init__(daemon=True, name="updater")
         self.cfg, self.worker, self.stop = cfg, worker, stop
+        self.held: dict[int, tuple[float, float]] = {}  # version that failed to install -> (next try, delay)
+
+    def failed(self, version: int):
+        """An install that failed is tried again after 5 min, then 10, 20... up to a day: never a tight loop."""
+        _, delay = self.held.get(version, (0.0, 150.0))
+        delay = min(delay * 2, 86400.0)
+        self.held[version] = (time.monotonic() + delay, delay)
+        log.warning("update %s held for %.0f min", version, delay / 60)
 
     def run(self):
         if not self.cfg.get("release_public_key"):
             log.info("updates off: no release_public_key in the settings")
             return
         self.stop.wait(5)
-        while not self.stop.is_set() and not self.worker.pending_update:
+        while not self.stop.is_set():
+            if self.worker.pending_update:  # being installed: wait for the outcome
+                self.stop.wait(5)
+                continue
             wait = float(self.cfg["update_check_s"])
             try:
                 staged = self.check()
                 if staged:
                     self.worker.pending_update = staged
-                    return
-            except Exception as e:  # hub unreachable, token not added yet: try again sooner
+                    continue
+            except Exception as e:  # hub unreachable, token not added yet, release read mid-publication: sooner
                 log.warning("update check failed (%s)", type(e).__name__)
                 wait = min(wait, 300.0)
             self.stop.wait(wait)
@@ -482,7 +496,7 @@ class Updater(threading.Thread):
         with urllib.request.urlopen(req, timeout=60) as r:
             return r.read()
 
-    def check(self) -> str | None:
+    def check(self) -> tuple[str, dict] | None:
         try:
             published = json.loads(self._get("/api/machines/worker/release"))
         except urllib.error.HTTPError as e:
@@ -491,6 +505,11 @@ class Updater(threading.Thread):
             raise
         release = verify_release(published, self.cfg["release_public_key"], installed_version())
         if release is None:
+            if _refusal in ("signature", "malformed"):  # possibly read while it was being published
+                raise RuntimeError("release refused: " + _refusal)
+            return None
+        held = self.held.get(release["version"])
+        if held and time.monotonic() < held[0]:
             return None
         staging = os.path.join(HERE, "update", str(release["version"]))
         shutil.rmtree(staging, ignore_errors=True)
@@ -498,39 +517,67 @@ class Updater(threading.Thread):
         for f in release["files"]:
             data = self._get("/api/machines/worker/files/" + f["name"])
             if hashlib.sha256(data).hexdigest() != f["sha256"] or len(data) != f["size"]:
-                log.warning("update %s refused: %s differs from the signed release", release["version"], f["name"])
                 shutil.rmtree(staging, ignore_errors=True)
-                return None
+                raise RuntimeError(f"update {release['version']}: {f['name']} differs from the signed release")
             with open(os.path.join(staging, f["name"]), "wb") as out:
                 out.write(data)
         with open(os.path.join(staging, "release.json"), "w", encoding="utf-8") as out:
             out.write(published["release"])
-        check = subprocess.run([sys.executable, os.path.join(staging, "voice_worker.py"), "--self-check",
-                                "--config", self.cfg["_path"]], cwd=staging, capture_output=True, timeout=120)
+        # -B: the check writes no __pycache__ in the staging folder (only the signed files are ever installed anyway)
+        check = subprocess.run([sys.executable, "-B", os.path.join(staging, "voice_worker.py"), "--self-check",
+                                "--config", self.cfg["_path"]], cwd=staging, capture_output=True, timeout=120,
+                               env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
         if check.returncode != 0:
             log.warning("update %s refused: its self-check failed (exit %s)", release["version"], check.returncode)
             shutil.rmtree(staging, ignore_errors=True)
+            self.failed(release["version"])
             return None
         log.info("update %s verified, installed once idle", release["version"])
-        return staging
+        return staging, release
 
-    def install(self, staging: str) -> bool:
-        """Copy the staged files over the installed ones (the settings file is never part of a release)."""
+    def install(self, staging: str, release: dict) -> bool:
+        """Put the files of the signed release in place, release.json last (the installed version changes only once
+        every file is there). Only the files the release lists: nothing else from the staging folder. A failure puts
+        the previous files back. The settings file is never part of a release."""
+        names = [f["name"] for f in release["files"]]
+        backup = os.path.join(HERE, "update", "previous")
+        replaced = []
         try:
-            for name in os.listdir(staging):
-                os.replace(os.path.join(staging, name), os.path.join(HERE, name))
-            shutil.rmtree(staging, ignore_errors=True)
-            log.info("update installed: version %s", installed_version())
-            return True
+            shutil.rmtree(backup, ignore_errors=True)
+            os.makedirs(backup)
+            for name in names:
+                dst = os.path.join(HERE, name)
+                if os.path.exists(dst):
+                    shutil.copy2(dst, os.path.join(backup, name))
+                os.replace(os.path.join(staging, name), dst)
+                replaced.append(name)
+            os.replace(os.path.join(staging, "release.json"), os.path.join(HERE, "release.json"))
         except OSError as e:
-            log.warning("update not installed (%s)", type(e).__name__)
+            for name in replaced:
+                try:
+                    if os.path.exists(os.path.join(backup, name)):
+                        os.replace(os.path.join(backup, name), os.path.join(HERE, name))
+                    else:
+                        os.remove(os.path.join(HERE, name))
+                except OSError:
+                    pass
+            log.warning("update %s not installed (%s): previous files kept", release["version"], type(e).__name__)
             return False
+        shutil.rmtree(staging, ignore_errors=True)
+        shutil.rmtree(backup, ignore_errors=True)
+        log.info("update installed: version %s", installed_version())
+        return True
+
+
+_refusal = None  # why verify_release refused the last release: signature, malformed, older, same
 
 
 def verify_release(published: dict, public_key_b64: str, current: int) -> dict | None:
     """The release (dict) if its signature verifies and its version is higher than `current`, else None (logged)."""
     import base64
 
+    global _refusal
+    _refusal = "malformed"
     try:
         text = published["release"]
         signature = base64.b64decode(published["signature"], validate=True)
@@ -540,6 +587,7 @@ def verify_release(published: dict, public_key_b64: str, current: int) -> dict |
         return None
     if not isinstance(text, str) or not ed25519.verify(key, text.encode("utf-8"), signature):
         log.warning("release refused: the signature does not verify")
+        _refusal = "signature"
         return None
     try:
         release = json.loads(text)
@@ -555,9 +603,11 @@ def verify_release(published: dict, public_key_b64: str, current: int) -> dict |
         log.warning("release refused: signed but malformed")
         return None
     if version <= current:
+        _refusal = "same" if version == current else "older"
         if version < current:
             log.warning("release %s refused: older than the installed %s", version, current)
         return None
+    _refusal = None
     return release
 
 
@@ -618,6 +668,9 @@ def supervise(cfg: dict) -> int:
         return 0
     delay = 10.0
     flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+    if os.path.exists(stop_file()):  # left by a `stop` while nothing ran: it was not meant for this start
+        os.remove(stop_file())
+        log.info("old STOP file removed")
     while True:
         if os.path.exists(stop_file()):
             os.remove(stop_file())

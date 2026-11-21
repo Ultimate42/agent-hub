@@ -188,6 +188,7 @@ describe('WebSocket routing and machines', () => {
     await pc.ws.next((m) => m.t === 'speak');
     const svc2 = await open('/machines/service', SERVICE_TOKEN);
     assert.strictEqual(await svc.ws.closed, 4000);
+    assert.strictEqual((await pc.ws.next((m) => m.t === 'cancel')).id, 'j3-1', 'the old service\'s job is cancelled');
     assert.deepStrictEqual((await svc2.ws.next((m) => m.t === 'machines')).machines.map((m) => m.machine), ['old-pc']);
     await pc.ws.next((m) => m.t === 'hello_again');
     svc2.ws.send(JSON.stringify({ t: 'speak', machine: 'old-pc', id: 'j4-1', texts: ['x'] }));
@@ -211,6 +212,50 @@ describe('WebSocket routing and machines', () => {
     assert.strictEqual(again.status, 101);
     again.ws.close();
     await again.ws.closed;
+  });
+
+  test('an unreadable or broken settings file refuses every machine, never throws, and is read again once fixed', async () => {
+    let uncaught = null;
+    const onUncaught = (e) => { uncaught = e; };
+    process.on('uncaughtException', onUncaught);
+    try {
+      const pc = await open('/machines/ws', MACHINE_TOKEN);
+      await pc.ws.next((m) => m.t === 'welcome');
+      fs.writeFileSync(file + '.new', JSON.stringify({ machines: { 'old-pc': { token_sha256: sha(MACHINE_TOKEN) } } }), { mode: 0o000 });
+      fs.renameSync(file + '.new', file);   // as if written by another user
+      const unreadable = process.getuid?.() === 0 ? null : await Promise.race([pc.ws.closed, wait(3000).then(() => 'still open')]);
+      if (unreadable !== null) assert.strictEqual(unreadable, 4003, 'live connection closed');
+      if (unreadable !== null) assert.strictEqual((await open('/machines/ws', MACHINE_TOKEN)).status, 401);
+      fs.rmSync(file); fs.mkdirSync(file);   // a folder instead of the file
+      await wait(300);
+      assert.strictEqual((await open('/machines/ws', MACHINE_TOKEN)).status, 401);
+      assert.doesNotThrow(() => machines.caller(MACHINE_TOKEN));
+      fs.rmSync(file, { recursive: true });
+      fs.writeFileSync(file, '{"machines": {"old-pc": ');   // cut in the middle
+      await wait(300);
+      assert.strictEqual((await open('/machines/ws', MACHINE_TOKEN)).status, 401);
+      writeMachines({ 'old-pc': { token_sha256: sha(MACHINE_TOKEN) } });
+      await wait(300);
+      const back = await open('/machines/ws', MACHINE_TOKEN);
+      assert.strictEqual(back.status, 101, 'accepted again once the file is readable');
+      back.ws.close(); await back.ws.closed;
+      assert.strictEqual(uncaught, null, 'no exception left the machines endpoint');
+    } finally { process.off('uncaughtException', onUncaught); }
+  });
+
+  test('a machine cannot send the service the hub\'s own messages', async () => {
+    const svc = await open('/machines/service', SERVICE_TOKEN);
+    await svc.ws.next((m) => m.t === 'machines');
+    const pc = await open('/machines/ws', MACHINE_TOKEN);
+    await pc.ws.next((m) => m.t === 'welcome');
+    await svc.ws.next((m) => m.t === 'machine_up');
+    for (const t of ['link_down', 'machines', 'machine_up', 'machine_down', 'speak']) pc.ws.send(JSON.stringify({ t, machines: [{ machine: 'ghost' }] }));
+    pc.ws.send(JSON.stringify({ t: 'state', loaded: true }));
+    const got = await svc.ws.next((m) => m.t === 'state');
+    assert.strictEqual(got.machine, 'old-pc');
+    assert.ok(!svc.ws.inbox.some((m) => ['link_down', 'machines', 'machine_up', 'machine_down', 'speak'].includes(m.t)), 'nothing else relayed');
+    pc.ws.close(); svc.ws.close();
+    await pc.ws.closed; await svc.ws.closed;
   });
 
   test('presence lists known machines that are off, and logs no frame content', async () => {

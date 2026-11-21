@@ -2,6 +2,8 @@
 settings, the signing tool. No engine, no hub: a small local HTTP server stands for the hub's release routes.
 
     python3 tests/voice_worker_unit.py
+
+Run it as a machine runs Python: WITHOUT PYTHONDONTWRITEBYTECODE (the install must cope with __pycache__ folders).
 """
 
 import base64
@@ -42,6 +44,11 @@ class Ed25519Tests(unittest.TestCase):
         sk = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
         self.assertEqual(ed25519.public_key(sk).hex(), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
         sig = ed25519.sign(sk, b"")
+        s = int.from_bytes(sig[32:], "little")
+        self.assertFalse(ed25519.verify(ed25519.public_key(sk), b"", sig[:32] + (s + ed25519.q).to_bytes(32, "little")),
+                         "S + q (same point, non-canonical S) is refused (RFC 8032 5.1.7)")
+        bad_point = ((ed25519.p - 1) | (1 << 255)).to_bytes(32, "little")  # x = 0 with the sign bit set
+        self.assertIsNone(ed25519._decompress(bad_point), "RFC 8032 5.1.3 step 4")
         self.assertTrue(sig.hex().startswith("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"))
         self.assertTrue(ed25519.verify(ed25519.public_key(sk), b"", sig))
         self.assertFalse(ed25519.verify(ed25519.public_key(sk), b"x", sig))
@@ -126,9 +133,13 @@ class UpdateTests(unittest.TestCase):
         code = ("import json, sys, threading; sys.path.insert(0, sys.argv[1]); import voice_worker as v;"
                 "cfg = v.load_config(sys.argv[2]); cfg['_path'] = sys.argv[2];"
                 "w = type('W', (), {'pending_update': None})();"
-                "u = v.Updater(cfg, w, threading.Event()); staged = u.check();"
-                "print(json.dumps({'staged': staged, 'installed': staged and u.install(staged), 'version': v.installed_version()}))")
-        return subprocess.run([sys.executable, "-c", code, self.install, self.config], capture_output=True, text=True, timeout=120)
+                "u = v.Updater(cfg, w, threading.Event())\n"
+                "try:\n staged = u.check()\nexcept Exception as e:\n staged = None\n"
+                "print(json.dumps({'staged': staged and staged[0], 'installed': bool(staged) and u.install(*staged), 'version': v.installed_version(),"
+                " 'held': {k: round(d) for k, (_, d) in u.held.items()}}))")
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}  # as on a real machine
+        return subprocess.run([sys.executable, "-c", code, self.install, self.config], capture_output=True, text=True,
+                              timeout=120, env=env)
 
     def publish(self, version, secret=SECRET, tamper=False):
         new = open(os.path.join(WORKER_DIR, "voice_worker.py"), "rb").read() + f"\n# release {version}\n".encode()
@@ -152,6 +163,42 @@ class UpdateTests(unittest.TestCase):
         with open(os.path.join(self.install, "release.json")) as f:
             self.assertEqual(json.load(f)["version"], 3)
         self.assertTrue(os.path.exists(self.config))   # the settings are never part of a release
+
+    def test_installed_next_to_pycache_folders_only_the_signed_files(self):
+        # A running program has imported its modules: __pycache__ exists where it is installed
+        subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import ed25519, phonon_render",
+                        self.install], check=True, env={k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"})
+        self.assertTrue(os.path.isdir(os.path.join(self.install, "__pycache__")))
+        self.publish(3)
+        self.hub.files["extra.py"] = b"not listed"
+        out = self.result()
+        self.assertTrue(out["installed"], out)
+        self.assertEqual(out["version"], 3)
+        self.assertFalse(os.path.exists(os.path.join(self.install, "extra.py")))
+        self.assertFalse(os.path.exists(os.path.join(self.install, "update", "3")))
+
+    def test_a_failed_install_keeps_the_previous_files_and_version_and_is_held(self):
+        before = open(os.path.join(self.install, "voice_worker.py"), "rb").read()
+        self.publish(3)
+        notes = b"notes"
+        data = json.loads(self.hub.published["release"])
+        data["files"].append(entry("notes.txt", notes))   # listed after voice_worker.py
+        self.hub.published = signed(3, data["files"])
+        self.hub.files["notes.txt"] = notes
+        os.makedirs(os.path.join(self.install, "notes.txt", "x"))  # cannot be replaced: the install fails midway
+        out = self.result()
+        self.assertFalse(out["installed"])
+        self.assertEqual(out["version"], 2, "release.json goes last: the version did not move")
+        self.assertEqual(open(os.path.join(self.install, "voice_worker.py"), "rb").read(), before, "put back")
+
+    def test_held_versions_wait_longer_each_time(self):
+        u = voice_worker.Updater({"release_public_key": None}, None, threading.Event())
+        delays = []
+        for _ in range(12):
+            u.failed(7)
+            delays.append(u.held[7][1])
+        self.assertEqual(delays[:3], [300.0, 600.0, 1200.0])
+        self.assertEqual(delays[-1], 86400.0)
 
     def test_a_release_signed_by_another_key_is_refused(self):
         self.publish(3, secret=OTHER_SECRET)

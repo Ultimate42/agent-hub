@@ -49,14 +49,18 @@ python voice-worker/release.py publish --private /path/outside/any/repo/release.
 The hub serves `release.json`, its detached Ed25519 signature and the files (`GET /api/machines/worker/release`,
 `/api/machines/worker/files/<name>`, machine token). The worker checks at start and every `update_check_s`: the signature
 must verify with `release_public_key` of its settings, the version must be higher than its own (a version never goes back),
-each file must match its sha256 and size, and the new program must pass `--self-check`; it is installed once no job runs,
-then `supervise` starts it again. The settings file is never part of a release. `ed25519.py` is pure Python (RFC 8032).
+each file must match its sha256 and size, and the new program must pass `--self-check` (run with `-B`); it is installed
+once no job runs: only the files the release lists, `release.json` last, the previous files put back if a copy fails.
+Then `supervise` starts it again. A release that fails to install is held 5 min, then 10, 20... up to a day, while the
+worker goes on serving: never a restart loop. A release read while it is being published is tried again within 5 min. The settings file is never part of a release. `ed25519.py` is pure Python (RFC 8032).
 
 ## Install on Windows without administrator rights
 
 `install.ps1` (next to the three program files): makes a venv (Python 3.12, `ptts==0.7.1`, numpy, `websockets==15.0.1`),
 copies the weights, writes the settings with a new token, prints the token's fingerprint, and registers a logon start
-(scheduled task of the user, or a shortcut in the user's Startup folder if the task is refused), then starts it.
+(scheduled task of the user, or a shortcut in the user's Startup folder if the task is refused), then starts it **through
+that same path** (`Start-ScheduledTask`: Windows starts it, not the application that runs the script, which may redirect
+AppData) and fails unless the program's own log says `worker N started` within 60 s; it prints `LastTaskResult`.
 `install.ps1 -Stop`, `install.ps1 -Uninstall`.
 
 ## Tests

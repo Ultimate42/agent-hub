@@ -28,6 +28,7 @@ import { parseTokenSpec } from '../config.js';
 import { logger } from '../utils/logger.js';
 
 const NAME_RE = /^[\w.-]{1,32}$/;
+const FROM_MACHINE = new Set(['hello', 'state', 'done', 'error', 'pong']);   // what a machine may send to the service
 const sha256 = (text) => crypto.createHash('sha256').update(text, 'utf8').digest();
 
 /**
@@ -94,19 +95,32 @@ export function createMachines(options = {}) {
   let serviceWs = null;
   let serviceSince = null;
 
+  // Any failure to read the settings (missing, unreadable, a folder, broken JSON) refuses every machine and keeps the hub
+  // alive: it must never stop the hub (its rooms) nor accept anyone. An unreadable file is tried again at every tick.
+  let lastProblem = null;
   function reload() {
     if (!opts.file) { registry = new Map(); return; }
-    let stamp;
-    try { const st = fs.statSync(opts.file); stamp = `${st.mtimeMs}:${st.size}`; } catch { stamp = 'missing'; }
-    if (stamp === registryStamp) return;
+    let stamp, problem = null, parsed = null;
+    try {
+      const st = fs.statSync(opts.file);
+      if (!st.isFile()) throw Object.assign(new Error('not a file'), { code: 'ENOTFILE' });
+      stamp = `${st.mtimeMs}:${st.size}`;
+      if (stamp === registryStamp) return;
+      parsed = parseMachinesFile(fs.readFileSync(opts.file, 'utf8'));
+    } catch (e) {
+      problem = e.code === 'ENOENT' ? 'settings file missing' : `settings file unreadable (${e.code || e.name})`;
+      stamp = null;   // tried again next time
+    }
     registryStamp = stamp;
-    if (stamp === 'missing') { registry = new Map(); log.warn('Machines: settings file missing: no machine accepted'); }
-    else {
-      const parsed = parseMachinesFile(fs.readFileSync(opts.file, 'utf8'));
+    if (problem) {
+      registry = new Map();
+      if (problem !== lastProblem) log.warn(`Machines: ${problem}: no machine accepted`);
+    } else {
       for (const p of parsed.problems) log.warn(`Machines: ${p}`);
       registry = parsed.machines;
       log.info('Machines: settings read', { machines: registry.size, revoked: [...registry.values()].filter((m) => m.revoked).length });
     }
+    lastProblem = problem;
     // A machine removed, revoked or given a new token loses its connection now
     for (const [name, m] of live) {
       const entry = registry.get(name);
@@ -168,6 +182,7 @@ export function createMachines(options = {}) {
         if (Number.isFinite(sent)) { m.rtt.push(Date.now() - sent); if (m.rtt.length > 100) m.rtt.shift(); }
         return;
       }
+      if (!FROM_MACHINE.has(msg.t)) return;   // a machine cannot speak for the hub (link_down, machines, machine_up...)
       if (msg.t === 'hello') m.hello = { version: msg.version ?? null, rendering: msg.rendering ?? null, threads: msg.threads ?? null, priority: msg.priority ?? null, platform: msg.platform ?? null };
       if (msg.t === 'hello' || msg.t === 'state') m.state = { loaded: !!msg.loaded, selftest: msg.selftest ?? null, stopping: !!msg.stopping, at: new Date().toISOString() };
       if ((msg.t === 'done' || msg.t === 'error') && m.job === msg.id) {
@@ -226,7 +241,11 @@ export function createMachines(options = {}) {
 
   // --- the service -------------------------------------------------------------------------------------------------
   function acceptService(ws) {
-    if (serviceWs) { serviceWs.replaced = true; serviceWs.close(4000, 'replaced by a new connection'); }
+    if (serviceWs) {
+      serviceWs.replaced = true; serviceWs.close(4000, 'replaced by a new connection');
+      // The jobs of the old service (restarted) are nobody's now: the machines stop them and are free for the new one
+      for (const m of live.values()) if (m.job) { toMachine(m, { t: 'cancel', id: m.job }); m.job = null; m.jobSince = null; }
+    }
     serviceWs = ws;
     serviceSince = new Date().toISOString();
     log.info('Machine service connected');

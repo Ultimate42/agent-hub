@@ -45,7 +45,7 @@ def _equal(P, Q):
 def _recover_x(y, sign):
     if y >= p:
         return None
-    x2 = (y * y - 1) * _inv(d * y * y + 1)
+    x2 = (y * y - 1) * _inv(d * y * y + 1) % p  # reduced: x = 0 with the sign bit set is refused (RFC 8032 5.1.3)
     if x2 == 0:
         return None if sign else 0
     x = pow(x2, (p + 3) // 8, p)
