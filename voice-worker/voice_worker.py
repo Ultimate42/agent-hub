@@ -463,14 +463,16 @@ class Updater(threading.Thread):
             return
         self.stop.wait(5)
         while not self.stop.is_set() and not self.worker.pending_update:
+            wait = float(self.cfg["update_check_s"])
             try:
                 staged = self.check()
                 if staged:
                     self.worker.pending_update = staged
                     return
-            except Exception as e:
+            except Exception as e:  # hub unreachable, token not added yet: try again sooner
                 log.warning("update check failed (%s)", type(e).__name__)
-            self.stop.wait(float(self.cfg["update_check_s"]))
+                wait = min(wait, 300.0)
+            self.stop.wait(wait)
 
     def _get(self, path: str) -> bytes:
         req = urllib.request.Request(http_base(self.cfg["hub_url"]) + path,
