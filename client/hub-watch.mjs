@@ -109,10 +109,24 @@ export async function shouldWake(msg, cfg, isReplyToMe) {
   return true;
 }
 
-export function buildPrompt(roomLabel, msgs, cfg) {
-  const lines = msgs.map((m) => `[Hub ${roomLabel} #${m.id} de ${m.author}${m.reply_to ? ` (réponse à #${m.reply_to})` : ''}] ${m.content}`);
+/** "(réponse à #12 de Alice : « premiers mots… »)": the hub names the author and the first words of the quoted message. A text that
+ *  already opens with a quote ("> Alice : …", what some clients write) says the same: then the number is enough. */
+export function replyNote(m) {
+  if (!m.reply_to) return '';
+  const quoted = typeof m.content === 'string' && m.content.startsWith('>');
+  const who = !quoted && m.reply_to_author ? ` de ${m.reply_to_author}` : '';
+  const what = !quoted && m.reply_to_excerpt ? ` : « ${m.reply_to_excerpt} »` : '';
+  return ` (réponse à #${m.reply_to}${who}${what})`;
+}
+
+/** The wake text: messages, and reactions that humans put on my messages (reactions_received, each with its own line). */
+export function buildPrompt(roomLabel, msgs, cfg, reactions = []) {
+  const lines = msgs.map((m) => `[Hub ${roomLabel} #${m.id} de ${m.author}${replyNote(m)}] ${m.content}`);
   const hint = cfg.replyHint || 'Réponds dans le salon (par ex. avec client/hub-send.mjs) si une réponse est attendue.';
-  return `Nouveau(x) message(s) dans le salon "${roomLabel}" (${msgs.length}) :\n${lines.join('\n')}\n\n${hint}\nTraite-les, puis termine ton tour.`;
+  if (!reactions.length) return `Nouveau(x) message(s) dans le salon "${roomLabel}" (${msgs.length}) :\n${lines.join('\n')}\n\n${hint}\nTraite-les, puis termine ton tour.`;
+  const rlines = reactions.map((r) => `[Hub ${roomLabel}] ${r.text}`);
+  if (!msgs.length) return `Réaction(s) dans le salon "${roomLabel}" (${reactions.length}), pas des messages : aucune réponse n'est due.\n${rlines.join('\n')}\n\nTiens-en compte si utile, puis termine ton tour.`;
+  return `Nouveau(x) message(s) dans le salon "${roomLabel}" (${msgs.length}) :\n${lines.join('\n')}\n\nRéaction(s) (${reactions.length}), pas des messages :\n${rlines.join('\n')}\n\n${hint}\nTraite-les, puis termine ton tour.`;
 }
 
 /** Split a command-line string into args (quotes supported). */
@@ -243,22 +257,23 @@ export class Watcher {
   }
 
   /** Execute one wake for a batch. Returns true on success. */
-  async wake(room, msgs) {
+  async wake(room, msgs, reactions = []) {
     const cfg = this.cfg;
-    const text = buildPrompt(room.label, msgs, cfg);
+    const text = buildPrompt(room.label, msgs, cfg, reactions);
     const log = (m) => this.log(m);
     if (cfg.mode === 'file') {
       fs.mkdirSync(cfg.inbox, { recursive: true });
-      const base = `${room.label.replace(/[^\w.-]/g, '_')}-${msgs[0].id}-${msgs.at(-1).id}`;
+      const range = msgs.length ? `${msgs[0].id}-${msgs.at(-1).id}` : `r${reactions[0].id}-r${reactions.at(-1).id}`;
+      const base = `${room.label.replace(/[^\w.-]/g, '_')}-${range}`;
       const f = path.join(cfg.inbox, base + '.json');
-      fs.writeFileSync(f + '.tmp', JSON.stringify({ room: room.label, messages: msgs.map(slim), text }, null, 2));
+      fs.writeFileSync(f + '.tmp', JSON.stringify({ room: room.label, messages: msgs.map(slim), ...(reactions.length ? { reactions } : {}), text }, null, 2));
       fs.renameSync(f + '.tmp', f);
       return true;
     }
     if (cfg.mode === 'exec') {
-      const payload = JSON.stringify({ room: room.label, messages: msgs.map(slim), text });
+      const payload = JSON.stringify({ room: room.label, messages: msgs.map(slim), ...(reactions.length ? { reactions } : {}), text });
       const r = await runChild(cfg.exec, [], { input: payload + '\n', cwd: cfg.cwd, shell: true, timeoutMs: cfg.turnTimeoutMs, log,
-        env: { HUB_WATCH_ROOM: room.label, HUB_WATCH_COUNT: String(msgs.length), HUB_WATCH_TEXT: text, HUB_WATCH_LAST_ID: String(msgs.at(-1).id) } });
+        env: { HUB_WATCH_ROOM: room.label, HUB_WATCH_COUNT: String(msgs.length), HUB_WATCH_REACTIONS: String(reactions.length), HUB_WATCH_TEXT: text, HUB_WATCH_LAST_ID: String(msgs.length ? msgs.at(-1).id : 0) } });
       if (!r.ok) log(`exec failed (code ${r.code}${r.error ? ', ' + r.error : ''})`);
       return r.ok;
     }
@@ -281,29 +296,32 @@ export class Watcher {
     try { room.name = (await this.api(room, '')).name || null; if (room.name) room.label = room.label.startsWith('room') ? room.name : room.label; } catch {}
     while (!this.stopping) {
       try {
-        const r = await this.api(room, `/messages/wait?timeout=${cfg.pollTimeoutMs}&auto_ack=false`);
+        // reactions=true: the hub also returns the reactions humans put on my messages (and wakes the wait for them); they are
+        // acknowledged below, with the messages, once the wake has succeeded
+        const r = await this.api(room, `/messages/wait?timeout=${cfg.pollTimeoutMs}&auto_ack=false&reactions=true`);
         backoff = cfg.backoffMinMs; rs.errors = 0;
         rs.lastPollOk = this.state.lastPollOk = Date.now(); this.heartbeat();
         const all = r.history ? [] : (r.messages || []).filter((m) => Number.isFinite(m?.id)).sort((a, b) => a.id - b.id);
-        if (!all.length) continue;
+        const reacts = (r.reactions_received || []).filter((e) => Number.isFinite(e?.id));
+        if (!all.length && !reacts.length) continue;
         for (const m of all) room.authors.set(m.id, m.author);
-        const maxId = all.at(-1).id;
+        const maxId = all.length ? all.at(-1).id : 0;
         const todo = [];
-        const decisions = await this.hubDecisions(room, all);
+        const decisions = all.length ? await this.hubDecisions(room, all) : null;
         for (const m of all) {
           const d = decisions?.get(m.id);
           if (d && !d.wake) { if (d.reason === 'loop-suspended') this.log(`${room.label} #${m.id}: wake suspended by the hub anti-loop guard`); continue; }
           // local checks stay as a safety net (own/system messages) and --only-mentions can only tighten the hub policy
           if (await shouldWake(m, cfg, (id) => this.isReplyToMe(room, id))) todo.push(m);
         }
-        if (todo.length) {
+        if (todo.length || reacts.length) {
           const wait = this.rateDelay();
           if (wait > 0) { this.log(`rate limit reached (${cfg.maxWakesPerMin}/min): waiting ${Math.ceil(wait / 1000)}s, messages stay unread`); await sleep(wait); }
           if (this.stopping) break;
           const ok = await this.mutex.run(async () => {
             this.wakes.push(Date.now()); this.state.lastWake = Date.now(); this.state.wakeCount++;
-            this.log(`wake [${cfg.mode}] ${room.label}: ${todo.length} message(s) #${todo[0].id}..#${todo.at(-1).id}`);
-            return this.wake(room, todo);
+            this.log(`wake [${cfg.mode}] ${room.label}: ${todo.length ? `${todo.length} message(s) #${todo[0].id}..#${todo.at(-1).id}` : ''}${todo.length && reacts.length ? ' + ' : ''}${reacts.length ? `${reacts.length} reaction(s)` : ''}`);
+            return this.wake(room, todo, reacts);
           });
           if (!ok) {
             this.state.failures++; this.heartbeat();
@@ -313,8 +331,9 @@ export class Watcher {
           }
           this.state.lastWakeOk = Date.now();
         }
-        await this.api(room, '/ack', { method: 'POST', body: JSON.stringify({ up_to_id: maxId }) });
-        rs.lastAcked = maxId; this.heartbeat();
+        await this.api(room, '/ack', { method: 'POST', body: JSON.stringify({ ...(maxId ? { up_to_id: maxId } : {}), ...(reacts.length ? { up_to_reaction_id: r.last_reaction_id ?? reacts.at(-1).id } : {}) }) });
+        if (maxId) rs.lastAcked = maxId;
+        this.heartbeat();
       } catch (e) {
         if (this.stopping) break;
         rs.errors++; this.state.failures++;
@@ -342,7 +361,7 @@ export class Watcher {
     this.log('watcher stopped');
   }
 }
-const slim = (m) => ({ id: m.id, author: m.author, created_at: m.created_at, reply_to: m.reply_to ?? null, text: m.content });
+const slim = (m) => ({ id: m.id, author: m.author, created_at: m.created_at, reply_to: m.reply_to ?? null, ...(m.reply_to_author ? { reply_to_author: m.reply_to_author } : {}), ...(m.reply_to_excerpt ? { reply_to_excerpt: m.reply_to_excerpt } : {}), text: m.content });
 
 export function statusOf(stateDir, maxAgeSec = 90) {
   const f = path.join(path.resolve(stateDir), 'heartbeat.json');

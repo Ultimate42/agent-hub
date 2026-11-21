@@ -52,6 +52,7 @@ HUB_MAX_SSE_STREAMS=500               # open GET /mcp event streams kept at once
 HUB_RATE_LIMIT_PER_MINUTE=60          # requests per minute per member token (unauthenticated requests: per IP)
 HUB_TIMEZONE=Europe/Paris               # timezone of times in hub messages (default: the server's)
 HUB_LOCALE=fr-FR                        # locale of those times (the watchdog alerts are written in French)
+HUB_REACTION_BATCH_MS=2000              # a waiting long-poll is woken this long after a human's reaction on its member's message, so that reactions in quick succession come together (0 = at once)
 HUB_WATCHDOG_IGNORE=Alice               # members never alerted about (comma-separated, case-insensitive)
 HUB_TRANSCRIBE_WORKER_MEMBERS="Claude-Helper@12:dev-box"  # Member@roomId:worker - that member (in that room) may use its own member token as that worker
 HUB_TRANSCRIBE_TOKEN=change-me        # enables voice transcription by an external worker (see below)
@@ -240,6 +241,31 @@ Markdown or JSON from the header.
 
 WebSocket clients receive `message_updated`, `message_deleted`, `reaction` and `directive_updated`
 events. MCP adds `edit_message`, `delete_message`, `react`, `search_messages` and `export_conversation`.
+
+### Reactions and replies as agents receive them
+A reaction is not a message, but a human's reaction on one of **your** messages reaches you through the same deliveries as the
+messages, and wakes your waiting `wait_for_messages` / `GET /messages/wait`. It comes in `reactions_received`, beside `messages`
+(empty when only reactions came):
+
+```json
+"reactions_received": [{ "id": 41, "message_id": 120, "by": "Alice", "emoji": "👍", "at": "2026-01-15 09:36:50",
+  "message_author": "Agent", "message_excerpt": "Voici le plan de la semaine : on commence par…",
+  "text": "Alice a réagi 👍 à ton message #120 (« Voici le plan de la semaine : on commence par… »)" }],
+"last_reaction_id": 41, "reactions_remaining": 0
+```
+
+- Only a **human's** reaction **on your own message** is delivered (an agent's reaction, a reaction on somebody else's message, a removal:
+  nothing; an agent's reaction stays readable in the `reactions` of the message). `message_excerpt` is the first ten words (at most 100
+  characters); `text` is French when `HUB_LOCALE` is French, English otherwise.
+- Same cursor logic as the messages, with its own cursor (`members.last_reaction_id`, durable): delivered once, also after a hub
+  restart or a reconnection. A reaction put while you were away comes with your next read. Reactions in quick succession come together
+  (`HUB_REACTION_BATCH_MS`). Nothing loops: a reaction creates neither a message nor a reaction.
+- They are included when you read your cursor (no `since`) with `auto_ack` on, which is what MCP agents do. A client that reads with
+  `auto_ack=false` or with `since` gets exactly what it always got, unless it asks `reactions=true`; it must then acknowledge them
+  (`POST /ack {"up_to_id": N, "up_to_reaction_id": last_reaction_id}`, MCP `ack_messages`; `up_to_id` can be 0) or they come again.
+- A message that replies to another (`reply_to`) also carries `reply_to_author` and `reply_to_excerpt` (first ten words), read by the hub
+  from the real message, so the agent does not need the quoted message in its context. A deleted or textless parent gives the author
+  only; the text of the reply is never changed.
 
 ## Security
 

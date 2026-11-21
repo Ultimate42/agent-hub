@@ -49,7 +49,10 @@ export function decide(msg, agent, ctx) {
 }
 
 export function formatMessage(msg, roomLabel, extra = '') {
-  const head = `[Hub ${roomLabel} #${msg.id} de ${msg.author}${msg.reply_to ? ` (réponse à #${msg.reply_to})` : ''}]`;
+  // the hub names the author and first words of the quoted message; a text that already opens with a quote says the same
+  const quoted = typeof msg.content === 'string' && msg.content.startsWith('>');
+  const cited = msg.reply_to ? ` (réponse à #${msg.reply_to}${!quoted && msg.reply_to_author ? ` de ${msg.reply_to_author}` : ''}${!quoted && msg.reply_to_excerpt ? ` : « ${msg.reply_to_excerpt} »` : ''})` : '';
+  const head = `[Hub ${roomLabel} #${msg.id} de ${msg.author}${cited}]`;
   return `${extra ? extra + '\n' : ''}${head} ${msg.content}`;
 }
 
