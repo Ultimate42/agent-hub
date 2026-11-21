@@ -5,6 +5,9 @@ import { logger } from './utils/logger.js';
 import { createAccessLog } from './utils/access-log.js';
 import { securityHeaders, corsHandler, rateLimitMiddleware } from './utils/security.js';
 import { setupWebSocket } from './ws/handler.js';
+import { routeUpgrades } from './ws/upgrade.js';
+import { createMachines } from './services/machines.js';
+import { machinesRouter } from './routes/machines.js';
 import apiRoutes from './routes/api.js';
 import mcpRoutes from './routes/mcp.js';
 import webRoutes from './routes/web.js';
@@ -24,6 +27,11 @@ import { releaseAllWaiters } from './services/messages.js';
 // Initialize Express
 const app = express();
 
+// Machines computing for a service (voice): presence and relay over WebSocket, see src/services/machines.js
+const machines = (config.machinesFile || config.machineServiceToken)
+  ? createMachines({ file: config.machinesFile, serviceToken: config.machineServiceToken })
+  : null;
+
 // Trust proxy (for correct IP behind reverse proxy): only the listed proxies (HUB_TRUSTED_PROXIES,
 // default loopback; add the reverse proxy's address or network) may set X-Forwarded-For.
 // Other containers reaching the port directly must not be able to spoof the client IP.
@@ -39,6 +47,7 @@ app.use(rateLimitMiddleware);
 app.use(filesRoutes);
 app.use(reuseRoutes); // /api/reuse/* (raw audio bodies: mounted before the JSON parser)
 app.use(gpuRoutes);   // /api/gpu/* (base64 input images, raw results: mounted before the JSON parser)
+app.use(machinesRouter(machines)); // /api/machines* (no body)
 
 // MCP carries files as base64 (upload_file): its JSON limit follows the max file size
 app.use('/mcp', express.json({ limit: Math.ceil(config.maxFileSize * 4 / 3) + 64 * 1024 }));
@@ -108,8 +117,14 @@ const server = createServer(app);
 server.keepAliveTimeout = 65000;
 server.headersTimeout = 66000;
 
-// Setup WebSocket
-const wss = setupWebSocket(server);
+// WebSocket endpoints behind one `upgrade` listener, routed by path (src/ws/upgrade.js)
+const wss = setupWebSocket();
+const upgradeRoutes = { '/ws': wss.handleRoomUpgrade };
+if (machines) {
+  upgradeRoutes['/machines/ws'] = machines.handleUpgrade;
+  upgradeRoutes['/machines/service'] = machines.handleUpgrade;
+}
+routeUpgrades(server, upgradeRoutes);
 
 // Initialize watchdog on the shared DB connection
 initWatchdogDb(database.db);
@@ -159,6 +174,7 @@ function shutdown(exitCode = 0) {
   if (wss?.clients) {
     wss.clients.forEach(ws => ws.terminate());
   }
+  machines?.close();
 
   server.close(() => {
     try { database.close(); } catch { /* already closed */ }

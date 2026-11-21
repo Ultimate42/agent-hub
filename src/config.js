@@ -158,6 +158,14 @@ export const config = {
   gpuLeaseMs: positiveInt(process.env.HUB_GPU_LEASE_SECONDS, 600) * 1000,
   gpuMaxAttempts: 2,
   gpuMaxWaitingPerOwner: positiveInt(process.env.HUB_GPU_MAX_WAITING, 20),
+  // Machines computing for a service (src/services/machines.js, program in voice-worker/). Disabled when both are unset.
+  // HUB_MACHINES_FILE: JSON {"machines": {"<name>": {"token_sha256": "<64 hex>", "revoked": false}}}, read again when it
+  // changes (no restart to add or revoke a machine); scripts/machines.js writes it. HUB_MACHINE_SERVICE_TOKEN: the
+  // service's token (clear, or "sha256:<64 hex>"). HUB_VOICE_WORKER_DIR: the signed release of the program (release.json,
+  // release.json.sig and the files it lists), served to machines as it is: the hub never signs anything.
+  machinesFile: process.env.HUB_MACHINES_FILE || null,
+  machineServiceToken: process.env.HUB_MACHINE_SERVICE_TOKEN || null,
+  voiceWorkerDir: process.env.HUB_VOICE_WORKER_DIR || null,
   // Rooms are deleted after this many days without messages (0 = never); agents can change it
   // per room (set_retention). A warning is posted retentionWarnMs before deletion.
   retentionDefaultDays: parseFloat(process.env.HUB_RETENTION_DEFAULT_DAYS ?? '7'),

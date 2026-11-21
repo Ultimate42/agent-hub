@@ -1,0 +1,2 @@
+# The voice worker's files are hashed and signed byte for byte: no end-of-line conversion on checkout
+voice-worker/* -text

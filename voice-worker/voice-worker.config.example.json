@@ -1,0 +1,14 @@
+{
+  "hub_url": "wss://hub.example.com/machines/ws",
+  "token": "<made by the installer; its fingerprint goes to the hub's admin>",
+  "model_dir": "C:\\Users\\alice\\voice-worker\\models\\phonon-40m-multilingual",
+  "voices_dir": "C:\\Users\\alice\\voice-worker\\models\\phonon-voices",
+  "quant": "q8_0",
+  "lang": "fr",
+  "rewrites": "all",
+  "threads": 2,
+  "priority": "idle",
+  "idle_unload_s": 600,
+  "update_check_s": 3600,
+  "release_public_key": "<base64 printed by release.py keygen on the publishing server>"
+}
