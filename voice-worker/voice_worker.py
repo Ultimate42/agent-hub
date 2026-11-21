@@ -285,6 +285,12 @@ class Worker:
         except Exception as e:
             raise Gone() from e
 
+    def settle(self):
+        """Wait for a model load under way (a thread stopped inside the engine at exit aborts the process)."""
+        loading = self.loading
+        if loading is not None:
+            loading.join()
+
     def state(self) -> dict:
         return {"loaded": self.engine.loaded, "selftest": self.engine.selftest, "busy": self.job is not None,
                 "stopping": self.stop.is_set()}
@@ -314,9 +320,10 @@ class Worker:
                 if self.stop.is_set() and not told_stopping:
                     told_stopping = True
                     self.send_state()  # the service stops choosing this machine; a job under way is finished
-                if self.stop.is_set() and self.job is None:
+                # never leave while the model loads: a thread stopped inside the engine aborts the process at exit
+                if self.stop.is_set() and self.job is None and self.loading is None:
                     return
-                if self.pending_update and self.job is None:
+                if self.pending_update and self.job is None and self.loading is None:
                     return
                 try:
                     raw = ws.recv(timeout=1.0)
@@ -491,6 +498,7 @@ def serve(cfg: dict, stop: threading.Event) -> int:
         if worker.pending_update:
             if worker.job is not None:
                 worker.job["thread"].join()
+            worker.settle()
             staging, release = worker.pending_update
             if updater.probe(staging, release) and updater.install(staging, release):
                 return EXIT_UPDATED
@@ -521,6 +529,7 @@ def serve(cfg: dict, stop: threading.Event) -> int:
     job = worker.job
     if job:  # a computation already started is finished (its connection is gone: nothing more to do)
         job["thread"].join()
+    worker.settle()
     log.info("worker stopped")
     return 0
 
