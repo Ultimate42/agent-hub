@@ -18,7 +18,7 @@ export const MAX_LABEL = 80;
 export const KINDS = ['yes', 'no', 'write', 'choice'];
 const TRIO = [{ label: 'Oui', kind: 'yes' }, { label: 'Non', kind: 'no' }, { label: 'Je te réponds', kind: 'write' }];
 const WORDS = { oui: TRIO[0], yes: TRIO[0], non: TRIO[1], no: TRIO[1], message: TRIO[2], write: TRIO[2] };
-const MARKER_END = /\n*[ \t]*\[(?:boutons|buttons)(?:[ \t]*:([^\]\n]*))?\][ \t]*$/i;
+const MARKER_END = /\n*[ \t]*\[(?:boutons|buttons)(?:[ \t]*:([^\]\n]*))?\]\s*$/i;
 const BLOCK_END = /\n*```central[ \t]*\n[\s\S]{1,8192}?\n```[ \t]*$/;
 
 /** The buttons as [{ label, kind }], or { error }. `buttons`: true, a JSON text of the array, or the array. */
