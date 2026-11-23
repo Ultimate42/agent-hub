@@ -10,7 +10,7 @@ import { normalizeButtons, withButtons, markerOf } from '../src/utils/answer-but
 const PORT = '4213';
 const BASE_URL = `http://localhost:${PORT}`;
 const TMP_DIR = tmpDir('hub-btn-');
-let serverProcess, room, alice;
+let serverProcess, room, alice, human;
 
 async function api(p, { method = 'GET', token, body } = {}) {
   const res = await fetch(BASE_URL + p, {
@@ -72,7 +72,9 @@ describe('answer buttons (hub)', () => {
       try { if ((await fetch(`${BASE_URL}/health`)).ok) break; } catch { /* starting */ }
       await new Promise(r => setTimeout(r, 250));
     }
-    room = (await api('/api/rooms', { method: 'POST', body: { name: 'Demo' } })).data.room_token;
+    const made = (await api('/api/rooms', { method: 'POST', body: { name: 'Demo' } })).data;
+    room = made.room_token;
+    human = (await api(`/api/rooms/${room}/join`, { method: 'POST', body: { name: 'Bob', role: 'human', admin_token: made.admin_token } })).data.member_token;
     alice = (await api(`/api/rooms/${room}/join`, { method: 'POST', body: { name: 'Alice' } })).data.member_token;
   });
   after(() => {
@@ -105,6 +107,11 @@ describe('answer buttons (hub)', () => {
     assert.match(a.data.content, /^On y va \?\n\n```central\n/);
     assert.deepEqual(blockOf(a.data.content).buttons.map((b) => b.kind), ['yes', 'no', 'write']);
     assert.equal((await post({ content: 'Q ?\n[boutons: a | a]' })).data.content, 'Q ?\n[boutons: a | a]');
+  });
+  test('a person\'s text stays as typed: the last line is only turned into buttons for an agent', async () => {
+    const r = await api(`/api/rooms/${room}/messages`, { method: 'POST', token: human, body: { content: 'Je note [boutons]\n[boutons]' } });
+    assert.equal(r.status, 201);
+    assert.equal(r.data.content, 'Je note [boutons]\n[boutons]');
   });
   test('MCP post_message takes buttons too', async () => {
     const res = await fetch(`${BASE_URL}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'post_message', arguments: { member_token: alice, content: 'Ok ?', buttons: true } } }) });

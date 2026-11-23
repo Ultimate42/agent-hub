@@ -330,8 +330,8 @@ export function postMessage(member, { content, type = 'message', reply_to, attac
   if (files.ids.length > 0 && (content === undefined || content === null)) content = '';
   if (typeof content !== 'string' || (!content && files.ids.length === 0)) return fail(400, 'Content is required');
   // Answer buttons (utils/answer-buttons.js): the text ends with the block the app draws as buttons
-  if (buttons === undefined || buttons === null || buttons === false) {
-    const marked = markerOf(content); // the last line `[boutons]` of a message that has no field for it
+  if ((buttons === undefined || buttons === null || buttons === false) && !isHumanRole(member.role)) {
+    const marked = markerOf(content); // the last line `[boutons]` of an agent's message that has no field for it (a person's text stays as typed)
     if (marked) { content = marked.content; buttons = marked.buttons; }
   }
   if (buttons !== undefined && buttons !== null && buttons !== false) {
