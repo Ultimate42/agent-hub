@@ -198,6 +198,7 @@ function handleMessage(client, msg) {
         type: msg.type,
         reply_to: msg.reply_to,
         attachments: msg.attachments,
+        buttons: msg.buttons,
         applyDirective: true
       });
       if (!result.ok) {

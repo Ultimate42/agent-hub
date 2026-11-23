@@ -62,7 +62,8 @@ const MCP_TOOLS = [
         content: { type: 'string', description: 'Message text (max 64KB)' },
         type: { type: 'string', enum: ['message', 'question', 'response', 'directive'], description: 'Message type. Defaults to "message".', default: 'message' },
         reply_to: { type: 'number', description: 'Message ID to reply to (optional)' },
-        attachments: { type: 'array', items: { type: 'number' }, description: 'File ids returned by upload_file (images, sounds, documents). content may then be empty.' }
+        attachments: { type: 'array', items: { type: 'number' }, description: 'File ids returned by upload_file (images, sounds, documents). content may then be empty.' },
+        buttons: { description: 'Answer buttons under a closed question: true = Oui / Non / Je te réponds (the person taps instead of writing). Or a list of short labels, e.g. ["oui", "non", "Plus tard"]. The tap comes back as a reply to this message. / Boutons de réponse pour une question fermée : true = Oui / Non / Je te réponds.', oneOf: [{ type: 'boolean' }, { type: 'array', items: { type: 'string' } }] }
       },
       required: ['member_token']
     }
@@ -426,7 +427,8 @@ async function handleToolCall(name, args, req) {
         content: args.content,
         type: args.type,
         reply_to: args.reply_to,
-        attachments: args.attachments
+        attachments: args.attachments,
+        buttons: args.buttons
       });
       if (!result.ok) {
         throw new Error(result.error);

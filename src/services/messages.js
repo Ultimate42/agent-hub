@@ -6,6 +6,7 @@ import { validateAttachmentIds, deleteAttachmentFiles } from './files.js';
 import { queueTranscriptions } from './transcription.js';
 import { reactionText } from '../utils/reaction-text.js';
 import { isHumanRole } from '../wake-policy.js';
+import { withButtons, markerOf } from '../utils/answer-buttons.js';
 
 export const MESSAGE_TYPES = ['message', 'question', 'response', 'directive'];
 export const MEMBER_ROLES = ['agent', 'human', 'observer', 'manager', 'second'];
@@ -298,7 +299,7 @@ export const validClientId = (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{8,6
  * Validate, store and publish a message.
  * @returns {{ok: true, message: object} | {ok: false, status: number, error: string}}
  */
-export function postMessage(member, { content, type = 'message', reply_to, attachments, applyDirective = false, client_id } = {}) {
+export function postMessage(member, { content, type = 'message', reply_to, attachments, applyDirective = false, client_id, buttons } = {}) {
   const fail = (status, error) => ({ ok: false, status, error });
 
   if (!member.permissions.includes('w')) return fail(403, 'Write permission required');
@@ -328,6 +329,16 @@ export function postMessage(member, { content, type = 'message', reply_to, attac
   // A message carrying files may have no text
   if (files.ids.length > 0 && (content === undefined || content === null)) content = '';
   if (typeof content !== 'string' || (!content && files.ids.length === 0)) return fail(400, 'Content is required');
+  // Answer buttons (utils/answer-buttons.js): the text ends with the block the app draws as buttons
+  if (buttons === undefined || buttons === null || buttons === false) {
+    const marked = markerOf(content); // the last line `[boutons]` of a message that has no field for it
+    if (marked) { content = marked.content; buttons = marked.buttons; }
+  }
+  if (buttons !== undefined && buttons !== null && buttons !== false) {
+    const b = withButtons(content, buttons);
+    if (b.error) return fail(400, b.error);
+    content = b.content;
+  }
   if (content.length > config.maxMessageSize) return fail(413, 'Message too large');
   if (typeof type !== 'string' || !MESSAGE_TYPES.includes(type)) {
     return fail(400, `Invalid type. Must be one of: ${MESSAGE_TYPES.join(', ')}`);
