@@ -1,0 +1,3 @@
+#!/bin/sh
+# Versioned hook (git config core.hooksPath .githooks): the message of a commit is checked like its content.
+exec node "$(git rev-parse --show-toplevel)/scripts/check-private.mjs" --message "$1" --require-motifs

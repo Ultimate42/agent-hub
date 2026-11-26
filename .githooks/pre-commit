@@ -1,0 +1,5 @@
+#!/bin/sh
+# Versioned hook, switched on once per clone with:  git config core.hooksPath .githooks
+# Refuses a commit whose content or identity holds a private motif. The list of motifs is a file OUTSIDE the repository: set
+# HUB_PRIVATE_MOTIFS to its path (see scripts/check-private.mjs). Without it the commit is refused, not waved through.
+exec node "$(git rev-parse --show-toplevel)/scripts/check-private.mjs" --staged --require-motifs

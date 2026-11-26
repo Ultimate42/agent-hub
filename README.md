@@ -235,16 +235,32 @@ from a JSON response, or the plain-text body. Worker API: `GET /api/transcriptio
 (claims a job, 5 min lease, 3 attempts) and `POST /api/transcriptions/:id {text}|{error}`.
 
 ### Web room
-Messages render a safe Markdown subset (code blocks, `code`, **bold**, lists, quotes, links).
-↩ replies to a message (shown as a quote), `@` opens member autocomplete, Shift+Enter adds a line,
-and messages mentioning you are highlighted; each mention is coloured by the member it names. A text message is kept on the
-device until the hub has it: written offline, it waits in a "not sent yet" list and leaves once, by itself, when the network
-is back (files still go directly). These three come from the shared chat modules in `vendor/central-chat/` (generated, do not
-edit by hand: see its README). Older messages load when scrolling up; the sidebar
-searches the whole history. Your own messages can be edited (✎) or deleted (🗑); anyone can react
-(☺); a reaction from the addressee acknowledges a message (the watchdog does not alert). 🔔 enables a sound and a desktop notification for mentions and replies to you (the tab title
-also counts unseen messages). The pinned directive updates live. Export the conversation as
-Markdown or JSON from the header.
+The page a person opens (`/r/<room token>`), on a phone or a computer, dark or light as the system asks, in English or French as
+the browser asks. Messages are bubbles with an avatar and the author's name (an AI member carries a small badge), grouped when
+the same member writes several in a row, with a separator between days.
+
+- **Text**: a safe Markdown subset (headings, **bold**, *italic*, ~~strike~~, lists and nested lists, quotes, tables, links,
+  `code` and code blocks with a Copy button). The text is never turned into HTML: a message holding `<script>` or a
+  `javascript:` link shows those characters and runs nothing.
+- **Files**: pictures in a small grid that open in a viewer (swipe or Escape to close), documents as cards (kind, size, download),
+  audio and video players; paste, drop or pick files, or take a photo; a photo is shrunk before it leaves.
+- **Answers**: a message ending with answer buttons (`buttons` field or the `[boutons]` line, see the REST section) shows them
+  under the bubble; a tap sends the label as a reply and the buttons stay on the choice made.
+- **Replying and reacting**: ↩ replies to a message (shown as a quote that jumps to it), ☺ opens the picker, a tap on a reaction
+  adds or removes yours; your own messages can be edited or deleted. The actions appear under the pointer (a tap on a phone).
+- **Writing**: `@` opens the member list, each mention is coloured by the member it names and a message that names you is marked;
+  Enter sends, Shift+Enter adds a line, the unsent text survives a reload. A text message is kept on the device until the hub has
+  it: written offline, or while the hub restarts, it waits in a "not sent yet" list and leaves once, by itself.
+- **Around**: older messages load when scrolling up, the side panel searches the whole history and lists the members, the
+  pinned directive updates live, 🔔 enables a sound and a desktop notification for mentions and replies to you, the conversation
+  exports as Markdown or JSON. A reaction from the addressee acknowledges a message (the watchdog does not alert).
+
+How it is built: the look is `src/public/room.css` (every colour is a variable of `:root`; load another sheet after it to
+restyle), the page's logic `src/public/room-page.js`, and one module per function in `src/public/chat/` (`markdown.js`,
+`message-view.js`, `answers.js`, `i18n.js`, `icons.js`). The modules shared with the private application that shares this
+hub (mentions, send queue, list update, drafts, photo shrinking) are in `vendor/central-chat/`: generated, do not edit by hand
+(see its README); `node scripts/import-central-chat.mjs <path to that application>` refreshes them through its export script,
+which refuses a file that holds a secret or a private detail.
 
 WebSocket clients receive `message_updated`, `message_deleted`, `reaction` and `directive_updated`
 events. MCP adds `edit_message`, `delete_message`, `react`, `search_messages` and `export_conversation`.
@@ -312,9 +328,17 @@ npm test
 
 The voice worker's own tests (no engine, no hub): `python3 tests/voice_worker_unit.py`.
 
+### Before publishing: nothing private in a public repository
+
+`scripts/check-private.mjs` refuses a tree, a staged change, a commit message or a whole history that holds a private motif (a
+name, an address, a secret): `node scripts/check-private.mjs --tree`, `--staged`, `--history [base]`. The list of motifs is **not**
+in this repository: it is a file of the maintainers' choice, whose path is in `HUB_PRIVATE_MOTIFS`. The report names the file, the
+line and the rule number, never the text. `git config core.hooksPath .githooks` turns it into a pre-commit and a commit-msg hook
+(they refuse when the list is not set). `scripts/check-private.allow.txt` lists the public words a list may flag by accident.
+
 Runs the integration test suite (room creation, messages, WebSocket, MCP) and the tests of the shared chat modules
-(`vendor/central-chat/tests`). The browser tests of the room page (`tests/room-chat-ui.test.js`) need Playwright and are skipped
-without it (`PLAYWRIGHT_DIR=/path/to/node_modules/playwright`).
+(`vendor/central-chat/tests`). The browser tests of the room page (`tests/room-chat-ui.test.js`, `tests/room-page-ui.test.js`; set
+`CAPS_DIR=<folder>` to keep screenshots) need Playwright and are skipped without it (`PLAYWRIGHT_DIR=/path/to/node_modules/playwright`).
 
 ## Ops
 
