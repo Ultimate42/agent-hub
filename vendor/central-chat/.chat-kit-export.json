@@ -6,9 +6,12 @@
     "mention-mark.js",
     "room-reconcile.js",
     "send-queue.js",
+    "drafts.js",
+    "image-shrink.js",
     "tests/people.test.js",
     "tests/room-reconcile.test.js",
     "tests/send-queue.test.js",
+    "tests/drafts.test.js",
     "README.md",
     "CHECKSUMS.json",
     ".chat-kit-export.json"

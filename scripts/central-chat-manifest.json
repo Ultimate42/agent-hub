@@ -1,0 +1,71 @@
+{
+  "name": "central-chat",
+  "version": 1,
+  "about": "Files of the private application's chat that this repository takes, nothing else (the same format as the manifest of its export script, which refuses a file that is not neutral at the source). Run scripts/import-central-chat.mjs; never edit vendor/central-chat by hand.",
+  "files": [
+    {
+      "from": "public/chat/people.js",
+      "to": "people.js"
+    },
+    {
+      "from": "public/chat/mention-menu.js",
+      "to": "mention-menu.js"
+    },
+    {
+      "from": "public/chat/mention-mark.js",
+      "to": "mention-mark.js"
+    },
+    {
+      "from": "public/room-reconcile.js",
+      "to": "room-reconcile.js"
+    },
+    {
+      "from": "public/send-queue.js",
+      "to": "send-queue.js"
+    },
+    {
+      "from": "public/drafts.js",
+      "to": "drafts.js"
+    },
+    {
+      "from": "public/image-shrink.js",
+      "to": "image-shrink.js"
+    }
+  ],
+  "tests": [
+    {
+      "from": "tests/chat-kit/people.test.js",
+      "to": "tests/people.test.js"
+    },
+    {
+      "from": "tests/chat-kit/room-reconcile.test.js",
+      "to": "tests/room-reconcile.test.js"
+    },
+    {
+      "from": "tests/send-queue.test.js",
+      "to": "tests/send-queue.test.js"
+    },
+    {
+      "from": "tests/drafts.test.js",
+      "to": "tests/drafts.test.js"
+    }
+  ],
+  "testRewrites": [
+    [
+      "'../../public/chat/",
+      "'../"
+    ],
+    [
+      "'../../public/",
+      "'../"
+    ],
+    [
+      "'../public/chat/",
+      "'../"
+    ],
+    [
+      "'../public/",
+      "'../"
+    ]
+  ]
+}

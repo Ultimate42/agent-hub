@@ -7,7 +7,12 @@
 // no longer blocks its room: it is only retried by its own delay (spaced up to 30 s), by Retry, or by the network coming back
 // (if it failed for lack of network), and it is shown with its reason, « Retry » and « Delete ». A send that is dropped
 // (no answer) or deleted is really cancelled (abort signal).
-// Pure logic (storage, send and timers are injected): testable without a browser.
+// A server that is down or restarting (a deployment cuts it for a few tens of seconds) is not a failure of the item: when a send
+// fails like that (network error, 502/503/504 of the proxy), the queue asks the health probe (`probe`) whether the server answers.
+// If not, it enters OUTAGE: nothing leaves, no attempt is counted (the item never becomes « not sent »), the probe is repeated
+// with a growing delay (1 s -> 10 s), and the moment it answers everything waiting leaves at once, in order (the client_id keeps it
+// to one copy). The page shows « Central redémarre, envoi dès son retour » meanwhile (outage.kind: 'restart' | 'unreachable').
+// Pure logic (storage, send, probe and timers are injected): testable without a browser.
 //
 // Storage names: localStorage key `<prefix>.outbox`, IndexedDB database `<prefix>-outbox`. The default prefix keeps the names
 // the first version used (QUEUE_KEY, DEFAULT_DB), so an item queued by an older page is still found and sent by this one. Another page picks its own
@@ -28,6 +33,18 @@ export const HOLD_TRIES = 3;
 /** A send with no answer or sign of life (progress) for this long is abandoned, counted as a passing failure. */
 export const STALL_MS = 90000;
 
+/** What a gateway says when the server behind it is down (a deployment): not a verdict on the message. */
+export const GATEWAY_DOWN = new Set([502, 503, 504]);
+/** Probe spacing during an outage: 1 s, 2 s, 4 s, 8 s, then 10 s (a deployment lasts tens of seconds: the return is seen fast);
+ *  30 s after OUTAGE_LONG probes (a real breakdown: no need to keep asking so often), ±20 % against tabs moving in step. */
+export const OUTAGE_MAX_DELAY_MS = 10000, OUTAGE_LONG = 40;
+export const outageDelay = (probes, random = Math.random) => Math.round((probes >= OUTAGE_LONG ? 30000 : Math.min(OUTAGE_MAX_DELAY_MS, 1000 * 2 ** Math.max(0, probes))) * (0.8 + 0.4 * random()));
+/** A server told it is restarting (WebSocket closed with 1012 « Service Restart ») counts for this long. */
+export const RESTART_NOTICE_MS = 120000;
+
+/** An item the server itself answered (a refusal, an error: not a gateway's « server down »): the outage does not speak for it. */
+export const answered = (it) => !!it?.status && !GATEWAY_DOWN.has(it.status);
+
 /** An item that is still waiting but has failed too often to hold back what follows (shown with its error). */
 export const isStuck = (it) => it?.state === 'waiting' && (it.tries || 0) >= HOLD_TRIES;
 
@@ -38,17 +55,22 @@ export const REASONS_FR = {
   storageFull: 'espace de stockage plein', emptyFile: 'fichier vide', fileGone: 'fichier plus disponible sur l’appareil',
   sessionExpired: 'session expirée, reconnecte-toi', forbidden: 'refusé par le serveur', notFound: 'salon introuvable',
   badType: 'type de fichier refusé', tooMany: 'trop d’envois d’un coup, nouvel essai bientôt', noAnswer: 'le serveur ne répond pas',
-  groupPending: 'les autres photos du message ne sont pas encore parties', cutOff: 'envoi coupé en route',
-  serverDown: 'serveur indisponible', offline: 'coupure réseau', refused: (status) => `refusé par le serveur (erreur ${status})`
+  groupPending: 'les autres pièces du message ne sont pas encore parties', cutOff: 'envoi coupé en route',
+  serverDown: 'serveur indisponible', offline: 'coupure réseau', refused: (status) => `refusé par le serveur (erreur ${status})`,
+  outageRestart: 'Central redémarre, envoi dès son retour', outageUnreachable: 'Central injoignable, envoi dès son retour'
 };
 export const REASONS_EN = {
   tooBig: (mb) => (mb ? `file too large, ${mb} MB at most` : 'file too large'),
   storageFull: 'storage full', emptyFile: 'empty file', fileGone: 'file no longer available on the device',
   sessionExpired: 'session expired, sign in again', forbidden: 'refused by the server', notFound: 'room not found',
   badType: 'file type refused', tooMany: 'too many sends at once, trying again soon', noAnswer: 'the server is not answering',
-  groupPending: 'the other photos of the message have not left yet', cutOff: 'send interrupted',
-  serverDown: 'server unavailable', offline: 'network down', refused: (status) => `refused by the server (error ${status})`
+  groupPending: 'the other parts of the message have not left yet', cutOff: 'send interrupted',
+  serverDown: 'server unavailable', offline: 'network down', refused: (status) => `refused by the server (error ${status})`,
+  outageRestart: 'Central is restarting, sending as soon as it is back', outageUnreachable: 'Central is unreachable, sending as soon as it is back'
 };
+
+/** The words of an outage (outage.kind), for the bubbles, the tags and the status pill. */
+export const outageText = (kind, reasons = REASONS_FR) => (kind === 'restart' ? reasons.outageRestart : reasons.outageUnreachable);
 
 /** Why a send failed, in the reader's words, from the HTTP status and the raw server text (kept in the log). */
 export function errorText({ status, error } = {}, reasons = REASONS_FR) {
@@ -64,7 +86,7 @@ export function errorText({ status, error } = {}, reasons = REASONS_FR) {
   if (status === 429) return reasons.tooMany;
   // The patterns below are also the texts this queue and its first host raise themselves (« Pas de réponse du serveur »…)
   if (status === 408 || /pas de réponse|ne répond pas|time(d)? ?out/i.test(e)) return reasons.noAnswer;
-  if (/photos du groupe/i.test(e)) return reasons.groupPending;
+  if (/(photos|pièces) du groupe/i.test(e)) return reasons.groupPending;
   if (/interrupted|aborted|interrompu|coupé/i.test(e)) return reasons.cutOff;
   if (status >= 500) return reasons.serverDown;
   if (!status) return reasons.offline;
@@ -135,13 +157,18 @@ export function idbBlobs(name = 'central-outbox', idb = globalThis.indexedDB) {
  * storage: localStorage (or equivalent); send(item, { blob, alive, signal }) -> result, or rejects an error { status? };
  * onChange(event): { type: 'added'|'sending'|'waiting'|'failed'|'sent'|'removed'|'reloaded', item, result?, error? };
  * prefix: the storage prefix (see storageNames; the key is `<prefix>.outbox`), or key to give the whole key.
+ * probe(): -> { up: true } | { up: false, status } : asks the server's health (a few seconds at most, never rejects). Without it, no
+ * outage mode: a failure counts as an attempt, as always. An error with `foreign: true` (a 4xx page of the proxy, no JSON body) is treated
+ * like a gateway error. Outage events: { type: 'outage', outage } (outage null = over).
  */
 export function createSendQueue({ storage, prefix, key = storageNames(prefix).key, send, blobs = memoryBlobs(), onChange = () => {}, now = Date.now,
-  setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (t) => clearTimeout(t), random = Math.random, stallMs = STALL_MS } = {}) {
+  setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = (t) => clearTimeout(t), random = Math.random, stallMs = STALL_MS, probe = null } = {}) {
   let items = [];
   const local = new Map(); // client_id -> Blob kept in memory (immediate send without reading IndexedDB, and a fallback if it refuses)
   let sending = null, running = null, again = false, timer = null, loaded = false;
   let current = null; // AbortController of the send in progress: dropped (no answer) or deleted = really cancelled
+  let outage = null; // { since, kind: 'restart' | 'unreachable', probes } while the server does not answer (nothing leaves)
+  let probeTimer = null, probing = false, restartNoticeAt = 0;
 
   function read() {
     try { const raw = JSON.parse(storage?.getItem(key) || '[]'); return Array.isArray(raw) ? raw.map(normalize).filter(Boolean) : []; } catch { return []; }
@@ -162,6 +189,7 @@ export function createSendQueue({ storage, prefix, key = storageNames(prefix).ke
   function schedule() {
     clearTimer(timer);
     timer = null;
+    if (outage) return; // the probe wakes the queue, not the items' own delays
     // Order is kept within each lane (room, tasks): what counts is the time of its head (and of what follows a head that
     // no longer holds back), the nearest one wakes the queue
     const due = [], held = new Set();
@@ -173,6 +201,59 @@ export function createSendQueue({ storage, prefix, key = storageNames(prefix).ke
     if (!due.length) return;
     const wait = Math.max(0, Math.min(...due.map(it => (it.next_at || 0) - now())));
     timer = setTimer(() => { timer = null; flush(); }, wait);
+  }
+
+  // --- Outage: the server does not answer (restart, breakdown) ---
+  // A restart is the most telling reading: once seen (gateway error, or the server's own notice), the outage keeps that name
+  const kindOf = (status) => (outage?.kind === 'restart' || status > 0 || now() - restartNoticeAt < RESTART_NOTICE_MS ? 'restart' : 'unreachable'); // status > 0: the proxy answered, Central behind it did not
+  const emitOutage = () => emit('outage', null, { outage: outage ? { ...outage } : null });
+  function startOutage(status, firstProbeMs) {
+    const kind = kindOf(status);
+    if (!outage) outage = { since: now(), kind, probes: 0 };
+    else if (outage.kind !== kind) outage.kind = kind;
+    else return;
+    clearTimer(timer); timer = null;
+    emitOutage();
+    scheduleProbe(firstProbeMs);
+  }
+  function scheduleProbe(delay = outageDelay(outage?.probes || 0, random)) {
+    clearTimer(probeTimer);
+    probeTimer = outage ? setTimer(() => { probeTimer = null; runProbe(); }, delay) : null;
+  }
+  async function runProbe() {
+    if (!outage || probing || !probe) return;
+    probing = true;
+    let r;
+    try { r = await probe(); } catch { r = { up: false }; }
+    probing = false;
+    if (!outage) return;
+    if (r?.up) return endOutage();
+    outage.probes++;
+    const kind = kindOf(r?.status);
+    if (kind !== outage.kind) { outage.kind = kind; emitOutage(); }
+    scheduleProbe();
+  }
+  function endOutage() {
+    const was = outage;
+    outage = null;
+    clearTimer(probeTimer); probeTimer = null;
+    for (const it of items) if (it.state === 'waiting' && !(isStuck(it) && answered(it))) it.next_at = 0; // everything leaves at once, in order (but not a « Not sent » item the server refuses: it keeps its delay)
+    save();
+    emit('outage', null, { outage: null, was });
+    flush();
+  }
+  /** Is the failed send a sign that the server is down (and not a verdict on the item)? Asks the probe, unless it is already known. */
+  async function serverIsDown(err) {
+    // Only a failure that says nothing about the message: no answer at all (network, timeout, watchdog) or a gateway's own error
+    // `foreign`: a 4xx that is not Central's own answer (no JSON body: a proxy page while the container is swapped, « 404 » read as
+    // « salon introuvable »). Central's own refusals always carry a JSON error: those stay final, never sent again in a loop.
+    if (!probe || (err?.status && !GATEWAY_DOWN.has(err.status) && !err.foreign)) return false;
+    if (outage) return true;
+    let r;
+    try { r = await probe(); } catch { r = { up: false }; }
+    if (r?.up) return false; // the server answers: the failure was this send's own (counted as an attempt)
+    startOutage(err?.status || r?.status);
+    return true;
   }
 
   /** Bounded send: with no answer or sign of life (alive()) for stallMs it is cancelled (signal) and the queue goes on;
@@ -204,6 +285,7 @@ export function createSendQueue({ storage, prefix, key = storageNames(prefix).ke
       again = false;
       const blocked = new Set(); // lanes (room, tasks) whose head is waiting: the rest of that lane waits behind it
       for (const id of items.map(x => x.client_id)) {
+        if (outage) break; // the server does not answer: nothing leaves until the probe sees it back
         const it = find(id);
         if (!it || it.state !== 'waiting') continue; // deleted meanwhile, or failed (does not stop what follows from leaving)
         const lane = laneOf(it);
@@ -229,6 +311,15 @@ export function createSendQueue({ storage, prefix, key = storageNames(prefix).ke
           sending = null;
           const cur = find(id); // another tab may have reloaded the queue during the send
           if (!cur) continue;
+          // Server down or restarting: not the item's fault, so not an attempt (it never turns « not sent »); it leaves when the probe sees the server back
+          if (await serverIsDown(err)) {
+            cur.next_at = 0;
+            cur.error = String(err?.message || err || 'échec').slice(0, 200);
+            cur.status = err?.status || null;
+            save();
+            emit('waiting', cur, { error: err, outage: true });
+            continue;
+          }
           cur.tries = (cur.tries || 0) + 1;
           cur.error = String(err?.message || err || 'échec').slice(0, 200);
           cur.status = err?.status || null;
@@ -309,6 +400,7 @@ export function createSendQueue({ storage, prefix, key = storageNames(prefix).ke
       const it = find(id);
       if (!it) return false;
       it.state = 'waiting';
+      if (outage) runProbe();
       // « Retry » = right now, and what precedes it too (except the other « Not sent » items: each has its own Retry)
       for (const x of items) if (x.state === 'waiting' && (x === it || !isStuck(x))) x.next_at = 0;
       save();
@@ -334,12 +426,21 @@ export function createSendQueue({ storage, prefix, key = storageNames(prefix).ke
     /** Network or tab back: what is waiting leaves at once, in order. Except a « Not sent » item the server refuses (it
      *  answered): it keeps its spaced delay. */
     wake() {
+      if (outage) runProbe(); // network or tab back during an outage: look at the server now instead of waiting for the next probe
       let any = false;
       for (const it of items) if (it.state === 'waiting' && it.next_at && !(isStuck(it) && it.status)) { it.next_at = 0; any = true; }
       if (any) save();
       return flush();
     },
     flush,
+    /** The outage in progress ({ since, kind, probes }) or null. */
+    get outage() { return outage ? { ...outage } : null; },
+    /** The server announced its restart (WebSocket closed with 1012): the queue holds back at once, without a failed send to learn it. */
+    announceRestart() {
+      if (!probe) return;
+      restartNoticeAt = now();
+      startOutage(undefined, 2500); // the old process may still answer for a moment: the first look comes a little later
+    },
     /** IndexedDB files that no longer belong to any item (sent by another tab, queue emptied). */
     async prune() {
       const keep = new Set(items.filter(it => it.blob).map(it => it.client_id));

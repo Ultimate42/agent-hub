@@ -13,5 +13,7 @@ at the next export (`CHECKSUMS.json` lets a test notice it).
 | `mention-mark.js` | puts the mentions of a message forward (coloured, stronger when it names the reader) |
 | `room-reconcile.js` | incremental update of a message list (append, replace one node, leave the rest alone) |
 | `send-queue.js` | persistent send queue: offline, in order, no duplicate on return (storage prefix is an option) |
+| `drafts.js` |  |
+| `image-shrink.js` |  |
 
 Run the tests of the module: `node --test --test-concurrency=1 vendor/central-chat/tests/*.test.js`.

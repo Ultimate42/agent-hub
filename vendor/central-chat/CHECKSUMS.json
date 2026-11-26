@@ -1,10 +1,13 @@
 {
-  "README.md": "78be7529b7595eedd3e1206656d908c54f28b9b133952eaf2119a3b546db059d",
+  "README.md": "b21b743723661942999b32a6f55b25c8d712f87117c3a9daa9f7c84969b4608f",
+  "drafts.js": "37c87146a5d86623e68b175d3bfee9a1616f756152a7d99b48aba555c69d15d6",
+  "image-shrink.js": "416ae375b730fd451b8106914f35dd5240b1af13f681fa8659e5c2826e06bd0a",
   "mention-mark.js": "2599270a1323fac6a55ecc25aed138a2e6623ed28acf6fb618eaea843caba26a",
   "mention-menu.js": "f028daa171d76d6bfed25aef518de3c90ec83162f835fd348eb02f90f7552795",
   "people.js": "0807973984a6c08f759e2ffefd62b7d0f05c31736b58d9d2a4f0a7a6773231dd",
   "room-reconcile.js": "da94c4872b52a279e33dc72a667b61eea70d44620bc26c4bcb24d573d2c2b59c",
-  "send-queue.js": "5ae9144d3ee497c995edce6ed50c4f82565b6fab73bea966dfe58d5876bb6e22",
+  "send-queue.js": "42fec5983009fba7ead49f8e76ff60763797d55b6dca3a46ee3a7fcb8798c086",
+  "tests/drafts.test.js": "aae36d87daf56d43a736c6992005db5ee8d7dcb52337db07bfacf10141fc9e37",
   "tests/people.test.js": "7c2a6e5dfc84c7a02d4ba0e5d514db662ad1a6d79af1721db33bed832cb32d19",
   "tests/room-reconcile.test.js": "ef91aef358d605840fa949a937fc083cc028ee039563743e173858a20aea2557",
   "tests/send-queue.test.js": "94f5bfd9a0188035c6d620fa1dda6eb41f07f97ad9626da5f4f251bad1213bed"
