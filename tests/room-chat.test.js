@@ -97,6 +97,37 @@ describe('The send queue wired to the hub', () => {
     assert.equal(calls[0].client_id, calls[1].client_id, 'the retry carries the same client_id, so the server answers the first message');
   });
 
+  test('the hub restarts: the message is not lost and not failed; it waits, says so, and leaves once when the hub answers again', async () => {
+    const timers = [];
+    let hubUp = false;
+    const calls = [];
+    const seen = [];
+    const storage = mem();
+    storage.setItem('agent-hub-token-room1', 'tok-room1');
+    const chat = createRoomChat({
+      room: 'room1', storage, getMyName: () => 'Alice',
+      fetchImpl: async (url, init) => { calls.push(JSON.parse(init.body)); return hubUp ? okResponse({ id: 11, content: 'hello' }) : errResponse(502, ''); },
+      probe: async () => (hubUp ? { up: true } : { up: false, status: 502 }),
+      setTimer: (fn) => timers.push(fn) && timers.length, clearTimer: () => {},
+      onSent: () => {}, onChange: (items, outage) => seen.push({ n: items.length, outage })
+    });
+    chat.start({ addEventListener: () => {}, document: { addEventListener: () => {}, hidden: false } });
+    await settle();
+    chat.send({ content: 'hello' });
+    await settle(); await settle();
+    assert.equal(calls.length, 1, 'one try, then the queue waits instead of trying again');
+    assert.equal(stored(storage).length, 1, 'kept on the device');
+    assert.equal(stored(storage)[0].state === 'failed', false, 'a restart does not make the message "not sent"');
+    assert.deepEqual(seen.at(-1).outage && seen.at(-1).outage.kind, 'restart');
+    assert.equal(outboxStatus(chat.items()[0], true, seen.at(-1).outage), 'The hub is restarting, it will be sent as soon as it is back');
+    hubUp = true;
+    for (const run of timers.splice(0)) await run(); // the clock asks the probe, which now answers
+    await settle(); await settle();
+    assert.deepEqual(stored(storage), []);
+    assert.equal(seen.at(-1).outage, null, 'the outage is over');
+    assert.equal(calls.filter((c) => c.client_id === calls[0].client_id).length, calls.length, 'always the same client_id: the hub keeps one copy');
+  });
+
   test('a message queued by the previous page load is sent by the next one', async () => {
     const storage = mem();
     const first = await setup({ storage, fetchImpl: async () => { throw new TypeError('Failed to fetch'); } });

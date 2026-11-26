@@ -50,16 +50,25 @@ describe('The room page and the shared chat modules', () => {
     fs.rmSync(TMP_DIR, { recursive: true, force: true });
   });
 
-  test('each exported module and the page glue are served as JavaScript, byte for byte', async () => {
-    for (const f of ['people.js', 'mention-menu.js', 'mention-mark.js', 'room-reconcile.js', 'send-queue.js']) {
+  test('each exported module and the page modules are served as JavaScript, byte for byte', async () => {
+    for (const f of ['people.js', 'mention-menu.js', 'mention-mark.js', 'room-reconcile.js', 'send-queue.js', 'drafts.js', 'image-shrink.js']) {
       const res = await fetch(`${BASE_URL}/vendor/central-chat/${f}`);
       assert.equal(res.status, 200, f);
       assert.match(res.headers.get('content-type'), /javascript/);
       assert.equal(await res.text(), fs.readFileSync(new URL(f, VENDOR), 'utf8'), f);
     }
-    const glue = await fetch(`${BASE_URL}/src/public/room-chat.js`);
-    assert.equal(glue.status, 200);
-    assert.equal(await glue.text(), fs.readFileSync(new URL('../src/public/room-chat.js', import.meta.url), 'utf8'));
+    const own = ['room-chat.js', 'room-page.js'].map((f) => [`/src/public/${f}`, `../src/public/${f}`])
+      .concat(fs.readdirSync(new URL('../src/public/chat/', import.meta.url)).map((f) => [`/src/public/chat/${f}`, `../src/public/chat/${f}`]));
+    assert.ok(own.length >= 7);
+    for (const [url, file] of own) {
+      const res = await fetch(`${BASE_URL}${url}`);
+      assert.equal(res.status, 200, url);
+      assert.match(res.headers.get('content-type'), /javascript/);
+      assert.equal(await res.text(), fs.readFileSync(new URL(file, import.meta.url), 'utf8'), url);
+    }
+    const css = await fetch(`${BASE_URL}/assets/room.css`);
+    assert.equal(css.status, 200);
+    assert.match(css.headers.get('content-type'), /text\/css/);
   });
 
   test('nothing else is served from there: other files, tests, traversal', async () => {
@@ -67,19 +76,33 @@ describe('The room page and the shared chat modules', () => {
       const res = await fetch(`${BASE_URL}/vendor/central-chat/${p}`);
       assert.equal(res.status, 404, p);
     }
+    for (const p of ['/src/public/room-ui.js', '/src/public/room.css', '/src/public/chat/nope.js', '/src/public/chat/..%2froom-chat.js', '/src/public/..%2f..%2fpackage.json', '/src/public/chat/markdown.js%00.md', '/src/public/chat/']) {
+      const res = await fetch(`${BASE_URL}${p}`);
+      assert.equal(res.status, 404, p);
+    }
   });
 
-  test('the page loads the glue and has the places for the queue; the old completion code is gone', async () => {
+  test('the page is a shell: its modules, its stylesheet, the places for the list, the queue and the composer', async () => {
     const html = await (await fetch(`${BASE_URL}/r/${room}`)).text();
-    assert.match(html, /import\('\/src\/public\/room-chat\.js'\)/);
+    assert.match(html, /<link rel="stylesheet" href="\/assets\/room\.css">/);
+    assert.match(html, /<script type="module" src="\/src\/public\/room-page\.js"><\/script>/);
     assert.match(html, /<div id="outbox" hidden><\/div>/);
-    assert.match(html, /chat\.send\(\{ content, reply_to: replyTo \}\)/);
-    assert.match(html, /chat\.decorate\(bodyEl\)/);
-    assert.match(html, /kitReady\.then\(connect\)/);
-    assert.match(html, /chat\.menuOpen\(\)/, 'the page asks the open "@" list before treating Enter as Send');
-    assert.match(html, /pointer: coarse[\s\S]{0,80}chat\.closeMenu\(\)/, 'on a touch screen Enter closes the list and sends');
-    assert.doesNotMatch(html, /attachMentionAutocomplete|mention-menu\b|memberNames/);
+    assert.match(html, /id="thread"/);
+    assert.match(html, /<div id="message-input"/);
+    assert.doesNotMatch(html, /<style>|onclick=/, 'no style block and no inline handler: the look and the logic are files');
+    assert.doesNotMatch(html, /attachMentionAutocomplete|memberNames/);
+    const page = await (await fetch(`${BASE_URL}/src/public/room-page.js`)).text();
+    assert.match(page, /chat\.send\(\{ content, reply_to: replyTo \}\)/);
+    assert.match(page, /chat\.decorate\(body\)/);
+    assert.match(page, /kitReady\.then\(connect\)/);
+    assert.match(page, /chat\.menuOpen\(\)/, 'the page asks the open "@" list before treating Enter as Send');
+    assert.match(page, /pointer: coarse[\s\S]{0,200}chat\.closeMenu\(\)/, 'on a touch screen Enter closes the list');
+    assert.doesNotMatch(page, /innerHTML\s*=\s*[^;]*(msg|content|author)/, 'a message is never given to innerHTML');
     const ui = await (await fetch(`${BASE_URL}/assets/room-ui.js`)).text();
-    assert.doesNotMatch(ui, /attachMentionAutocomplete/);
+    assert.doesNotMatch(ui, /attachMentionAutocomplete|renderMarkdown/);
+  });
+
+  test('the page files are not rate limited: three reloads in a minute leave every module available', async () => {
+    for (let i = 0; i < 80; i++) assert.equal((await fetch(`${BASE_URL}/src/public/chat/markdown.js`)).status, 200);
   });
 });

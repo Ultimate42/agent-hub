@@ -137,8 +137,10 @@ export function corsHandler(req, res, next) {
  * Excludes long-poll requests (/messages/wait) from rate limiting
  */
 export function rateLimitMiddleware(req, res, next) {
-  // Exclude long-poll and shared-file downloads (a room page loads many images at once)
-  if (req.method === 'GET' && (req.path.includes('/messages/wait') || req.path.startsWith('/files/') || req.path === '/api/transcriptions/next')) {
+  // Exclude long-poll, shared-file downloads (a room page loads many images at once) and the room page's own scripts and stylesheet
+  // (about twenty small files per page load: three reloads in a minute must not break the page)
+  if (req.method === 'GET' && (req.path.includes('/messages/wait') || req.path.startsWith('/files/') || req.path === '/api/transcriptions/next' ||
+      req.path.startsWith('/assets/') || req.path.startsWith('/src/public/') || req.path.startsWith('/vendor/central-chat/'))) {
     return next();
   }
 

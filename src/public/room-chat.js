@@ -50,16 +50,21 @@ async function failure(res) {
  * createRoomChat({ room, storage, getMyName, onSent, onChange, fetchImpl })
  *   room: the room token (the queue's `thread`) · getMyName(): the reader's name in this room
  *   onSent(message): the server stored a queued message (the page shows it at once, the live feed would too) ·
- *   onChange(items): the queue's items for this room changed (the page redraws its "not sent yet" list)
+ *   onChange(items, outage): the queue's items for this room changed (the page redraws its "not sent yet" list); `outage` is null, or
+ *   { kind: 'restart' | 'unreachable' } while the server does not answer (nothing leaves, nothing is lost)
+ *   probe(): optional, -> { up: true } | { up: false, status }: asks the server's health after a failed send (the queue then waits out a restart)
  */
-export function createRoomChat({ room, storage = globalThis.localStorage, getMyName = () => null, onSent = () => {}, onChange = () => {}, fetchImpl = (...a) => globalThis.fetch(...a), setTimer, clearTimer } = {}) {
+export function createRoomChat({ room, storage = globalThis.localStorage, getMyName = () => null, onSent = () => {}, onChange = () => {}, fetchImpl = (...a) => globalThis.fetch(...a), probe = null, setTimer, clearTimer } = {}) {
   const colors = createRoomColors(storage, room);
   let members = [];
   let names = [];
   let menu = null;
 
+  let outage = null; // { kind: 'restart' | 'unreachable' } while the server does not answer: nothing leaves, nothing is lost
   const queue = createSendQueue({
-    storage, prefix: STORAGE_PREFIX, ...(setTimer ? { setTimer, clearTimer } : {}),
+    storage, prefix: STORAGE_PREFIX,
+    // asked after a failed send, when the page gives one: is the server down (a restart), or is it this message it refuses?
+    ...(probe ? { probe } : {}), ...(setTimer ? { setTimer, clearTimer } : {}),
     // the item's own room decides the address and the member token: a message queued in another room by another tab leaves too
     send: async (item, { signal }) => {
       const token = storage?.getItem(tokenKey(item.thread));
@@ -74,7 +79,8 @@ export function createRoomChat({ room, storage = globalThis.localStorage, getMyN
     },
     onChange: (e) => {
       if (e.type === 'sent' && e.item.thread === room && e.result) onSent(e.result);
-      onChange(mine());
+      if (e.type === 'outage') outage = e.outage;
+      onChange(mine(), outage);
     }
   });
   const mine = () => queue.list((it) => it.thread === room && it.kind === 'message');
@@ -90,6 +96,8 @@ export function createRoomChat({ room, storage = globalThis.localStorage, getMyN
       names = next;
       return changed;
     },
+    /** The colour of a member's avatar and mentions (null for a name that has none). */
+    color: (name) => colors.color(name),
     /** True when `text` names the reader (the hub's own test: the same that wakes an agent). */
     mentionsMe: (text) => mentions(text, getMyName()),
     /** Puts the mentions of a rendered message forward; true when it names the reader. */
@@ -126,32 +134,35 @@ export function createRoomChat({ room, storage = globalThis.localStorage, getMyN
 }
 
 /** The words under a queued message. */
-export function outboxStatus(item, online = true) {
+export function outboxStatus(item, online = true, outage = null) {
+  if (outage) return outage.kind === 'restart' ? 'The hub is restarting, it will be sent as soon as it is back' : 'Waiting for the network, it will be sent by itself';
   if (item.sending) return 'Sending…';
   if (item.state === 'failed' || isStuck(item)) return `Not sent: ${errorText(item, REASONS_EN)}`;
   return online && !item.tries ? 'Sending…' : 'Waiting for the network, it will be sent by itself';
 }
 
-/** Draws the queued messages of the room into `box` (text only, no HTML): the message, its state, Retry and Delete. */
-export function renderOutbox(box, items, { retry, remove, online = true } = {}) {
+/** Draws the queued messages of the room into `box` (text only, no HTML): the message, its state, Retry and Delete.
+ *  `t` (optional) translates the two buttons: t('retry') and t('delete'); the page's own words are used when it has them. */
+export function renderOutbox(box, items, { retry, remove, online = true, t = null, outage = null } = {}) {
   box.replaceChildren();
   box.hidden = !items.length;
+  const word = (key, fallback) => { const w = t?.(key); return w && w !== key ? w : fallback; };
   for (const it of items) {
     const row = box.ownerDocument.createElement('div');
-    row.className = 'message own pending';
+    row.className = 'msg message own pending';
     row.dataset.clientId = it.client_id;
     const body = box.ownerDocument.createElement('div');
-    body.className = 'message-body';
+    body.className = 'message-body bubble';
     body.textContent = it.payload?.content || '';
     const status = box.ownerDocument.createElement('div');
     status.className = 'pending-status' + (it.state === 'failed' || isStuck(it) ? ' failed' : '');
-    status.textContent = outboxStatus(it, online);
+    status.textContent = outboxStatus(it, online, outage);
     row.append(body, status);
     if (!it.sending) {
-      for (const [label, fn] of [['Retry', retry], ['Delete', remove]]) {
+      for (const [label, fn] of [[word('retry', 'Retry'), retry], [word('delete', 'Delete'), remove]]) {
         const b = box.ownerDocument.createElement('button');
         b.type = 'button';
-        b.className = 'header-btn';
+        b.className = 'btn';
         b.textContent = label;
         b.addEventListener('click', () => fn?.(it.client_id));
         status.append(' ', b);

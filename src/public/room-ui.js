@@ -1,88 +1,7 @@
-// Room page helpers (served as /assets/room-ui.js): Markdown rendering, voice recording, the plain-text editor.
-// (The "@" completion and the send queue come from the shared chat modules, see room-chat.js.) Kept out of the inline page script to avoid template-literal escaping.
+// Room page helpers (served as /assets/room-ui.js): voice recording, the plain-text editor, clipboard images, the notification sound.
+// (Markdown is chat/markdown.js; the "@" completion and the send queue come from the shared chat modules, see room-chat.js.)
 
 (function () {
-  function esc(str) {
-    return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;').replace(/'/g, '&#x27;');
-  }
-
-  // ---------------------------------------------------------------------------
-  // Markdown (safe subset): the text is HTML-escaped first, then a few tags are added.
-  // Supports ``` code blocks ```, `code`, **bold**, *italic*, _italic_, ~~strike~~,
-  // [links](https://...), bare URLs, # headings, > quotes, - / 1. lists.
-  // ---------------------------------------------------------------------------
-  const PH = '\u0000';
-
-  function inline(text, slots) {
-    const keep = (html) => { slots.push(html); return PH + (slots.length - 1) + PH; };
-    return text
-      .replace(/`([^`\n]+)`/g, (_, code) => keep('<code>' + code + '</code>'))
-      .replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) =>
-        keep('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + label + '</a>'))
-      .replace(/https?:\/\/(?:(?!&quot;|&#x27;|&lt;|&gt;)[^\s<])+/g, (match) => {
-        const url = match.replace(/[.,;:!?)\]]+$/, '');
-        return keep('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + '</a>') +
-          match.slice(url.length);
-      })
-      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/(^|[^\w*])\*([^*\n]+)\*(?![\w*])/g, '$1<em>$2</em>')
-      .replace(/(^|[^\w])_([^_\n]+)_(?!\w)/g, '$1<em>$2</em>')
-      .replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
-  }
-
-  function renderMarkdown(src) {
-    const slots = [];
-    const keep = (html) => { slots.push(html); return PH + (slots.length - 1) + PH; };
-    let text = String(src || '').replace(/\u0000/g, '');
-
-    // Fenced code blocks first (their content is never formatted)
-    text = text.replace(/```[\w+-]*[ \t]*\n?([\s\S]*?)```/g, (match, code, offset, whole) => {
-      const before = offset > 0 && whole[offset - 1] !== '\n' ? '\n' : '';
-      const nextChar = whole[offset + match.length];
-      const after = nextChar !== undefined && nextChar !== '\n' ? '\n' : '';
-      return before + keep('<pre><code>' + esc(code.replace(/\n$/, '')) + '</code></pre>') + after;
-    });
-    text = esc(text);
-
-    const out = [];
-    let list = null; // 'ul' | 'ol'
-    const closeList = () => { if (list) { out.push('</' + list + '>'); list = null; } };
-
-    for (const line of text.split('\n')) {
-      let m;
-      if (new RegExp('^' + PH + '\\d+' + PH + '$').test(line.trim())) {
-        closeList();
-        out.push(line.trim());
-      } else if ((m = line.match(/^(#{1,6})\s+(.*)$/))) {
-        closeList();
-        out.push('<div class="md-h md-h' + m[1].length + '">' + inline(m[2], slots) + '</div>');
-      } else if ((m = line.match(/^&gt;\s?(.*)$/))) {
-        closeList();
-        out.push('<blockquote>' + inline(m[1], slots) + '</blockquote>');
-      } else if ((m = line.match(/^\s*[-*+]\s+(.*)$/)) || (m = line.match(/^\s*\d+[.)]\s+(.*)$/))) {
-        const kind = /^\s*\d/.test(line) ? 'ol' : 'ul';
-        if (list !== kind) { closeList(); out.push('<' + kind + '>'); list = kind; }
-        out.push('<li>' + inline(m[1], slots) + '</li>');
-      } else if (!line.trim()) {
-        closeList();
-        out.push('<br>');
-      } else {
-        closeList();
-        out.push(inline(line, slots) + '<br>');
-      }
-    }
-    closeList();
-
-    let html = out.join('').replace(/(<br>)+$/, '');
-    const restore = new RegExp(PH + '(\\d+)' + PH, 'g');
-    // Slots can contain other slots (link inside a heading...): restore until stable
-    for (let i = 0; i < 3 && restore.test(html); i++) {
-      html = html.replace(restore, (_, n) => slots[Number(n)]);
-    }
-    return html;
-  }
-
   // ---------------------------------------------------------------------------
   // Voice recording (MediaRecorder; needs HTTPS or localhost)
   // ---------------------------------------------------------------------------
@@ -310,5 +229,5 @@
     else alert('No image in the clipboard.');
   }
 
-  window.RoomUI = { renderMarkdown, toggleRecording, beep, createPlainEditor, pasteClipboardImages };
+  window.RoomUI = { toggleRecording, beep, createPlainEditor, pasteClipboardImages };
 })();
