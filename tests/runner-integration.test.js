@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import { normalizeConfig } from '../runner/lib.js';
 import { Runner } from '../runner/runner.js';
 import { makeFakeQuery, until } from './runner-helpers.js';
-import { tmpDir } from './tmp.js';
+import { tmpDir, rmDir, stopProc } from './tmp.js';
 
 const PORT = '4187';
 const BASE = `http://localhost:${PORT}`;
@@ -25,7 +25,7 @@ const startHub = async () => {
   hub = spawn('node', ['src/index.js'], { cwd: path.resolve(import.meta.dirname, '..'), env: { ...process.env, PORT, PUBLIC_URL: BASE, DB_PATH: DB }, stdio: 'ignore' });
   await until(async () => { try { return (await fetch(`${BASE}/health`)).ok; } catch { return false; } }, 15000);
 };
-const stopHub = () => new Promise((r) => { hub.once('exit', r); hub.kill('SIGTERM'); });
+const stopHub = () => stopProc(hub);
 const flat = (calls) => calls.flatMap((c) => c.inputs).filter((x) => x.startsWith('[Hub'));
 
 describe('runner contre un vrai hub (DB temporaire)', () => {
@@ -39,7 +39,7 @@ describe('runner contre un vrai hub (DB temporaire)', () => {
     }
     fs.writeFileSync(path.join(TMP, 'room.tok'), roomToken);
   });
-  after(async () => { if (hub && hub.exitCode === null) await stopHub(); fs.rmSync(TMP, { recursive: true, force: true }); });
+  after(async () => { await stopHub(); rmDir(TMP); });
 
   for (const transport of ['ws', 'poll']) {
     test(`transport ${transport} : étiquetage, filtre, anti-boucle, reconnexion, arrêt propre`, async () => {

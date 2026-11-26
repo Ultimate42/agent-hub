@@ -6,7 +6,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { until } from './runner-helpers.js';
 import { Watcher, buildConfig, parseArgs, buildPrompt, replyNote } from '../client/hub-watch.mjs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 const PORT = '4211';
 const BASE = `http://localhost:${PORT}`;
@@ -59,7 +59,7 @@ describe('watcher kit against a real hub', () => {
   });
   after(async () => {
     await w?.stop();
-    if (hub && hub.exitCode === null) await new Promise((r) => { hub.once('exit', r); hub.kill('SIGTERM'); });
+    await stopProc(hub);
   });
 
   test('a human reaction wakes the kit with the ready-to-read line, once', async () => {

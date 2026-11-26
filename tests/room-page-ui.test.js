@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc, rmDir } from './tmp.js';
 
 // The room page in a real Chromium, on a phone (390 px) and on a computer (1280 px): Markdown is drawn (list, table, code with its Copy
 // button, link), a message with tags and a javascript: link stays text and runs nothing, a picture and a file are drawn, answer buttons
@@ -53,8 +53,8 @@ describe('Room page: what a person sees (real browser)', { skip: !pw && 'Playwri
   });
   after(async () => {
     await browser?.close();
-    server?.kill('SIGTERM');
-    fs.rmSync(TMP_DIR, { recursive: true, force: true });
+    await stopProc(server);
+    rmDir(TMP_DIR);
   });
 
   test('Markdown is drawn: heading, numbered list, link, table, code block with its Copy button, bare link', async () => {

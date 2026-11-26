@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 const PORT = '4131';
 const BASE_URL = `http://localhost:${PORT}`;
@@ -78,11 +78,7 @@ describe('Reply-to validation (FOREIGN KEY fix)', () => {
   });
 
   after(async () => {
-    if (serverProcess) {
-      serverProcess.kill('SIGTERM');
-      // Wait a bit for clean shutdown
-      await new Promise(r => setTimeout(r, 500));
-    }
+    await stopProc(serverProcess);
     // Clean up test DB files
     try { fs.unlinkSync(TEST_DB_PATH); } catch {}
     try { fs.unlinkSync(TEST_DB_PATH + '-wal'); } catch {}

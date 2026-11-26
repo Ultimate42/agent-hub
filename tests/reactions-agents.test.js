@@ -5,7 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import Database from 'better-sqlite3';
 import WebSocket from 'ws';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 import { excerpt } from '../src/utils/excerpt.js';
 import { reactionText } from '../src/utils/reaction-text.js';
 
@@ -33,9 +33,7 @@ async function startHub() {
   throw new Error('hub did not start');
 }
 async function stopHub() {
-  const p = proc;
-  if (!p || p.exitCode !== null) return;
-  await new Promise(resolve => { p.once('exit', resolve); p.kill('SIGTERM'); });
+  await stopProc(proc);
 }
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 

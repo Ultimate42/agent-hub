@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 // Wake webhooks: (1) a public hostname resolving to a private address is refused and the vetted
 // address is the one connected to, (2) max_retries is honoured with a capped backoff, (3) the
@@ -69,10 +69,11 @@ describe('wake webhooks hardening', () => {
     const join = async (name) => (await req(`/api/rooms/${room.room_token}/join`, { method: 'POST', body: { name } })).data.member_token;
     alice = await join('Alice'); bob = await join('Bob'); carol = await join('Carol');
   });
-  after(() => {
-    proc?.kill('SIGTERM');
+  after(async () => {
+    await stopProc(proc);
     hook?.close();
-    for (const f of [DB, DB + '-wal', DB + '-shm', process.env.DB_PATH, process.env.DB_PATH + '-wal', process.env.DB_PATH + '-shm']) try { fs.unlinkSync(f); } catch {}
+    // The in-process import of src/db.js holds its own database open: close it, or Windows refuses to delete the file.
+    (await import('../src/db.js')).database.close();
   });
 
   test('resolveWebhookTarget: private results refused unless allowPrivate, vetted address returned', async () => {

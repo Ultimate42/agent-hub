@@ -7,7 +7,7 @@ import fs from 'node:fs';
 // Repository root (tests must run from any checkout, not only the VPS path)
 const ROOT = path.resolve(import.meta.dirname, '..');
 import { isMentioned } from '../src/utils/mentions.js';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 const PORT = '4150';
 const BASE = `http://localhost:${PORT}`;
@@ -38,8 +38,8 @@ describe('Listen loop wording', () => {
     }
     roomToken = (await rpc('create_room', { name: 'Loop' })).room_token;
   });
-  after(() => {
-    proc?.kill('SIGTERM');
+  after(async () => {
+    await stopProc(proc);
     for (const s of ['', '-wal', '-shm']) try { fs.unlinkSync(DB + s); } catch {}
   });
 

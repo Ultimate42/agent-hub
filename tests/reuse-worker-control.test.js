@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc, rmDir } from './tmp.js';
 
 // Remote control of a worker machine from the hub: settings overrides (enable_3d...) and GPU tests
 // (remote --gpu-test, ComfyUI bench), driven by the admin token, run by the worker between two jobs.
@@ -66,9 +66,9 @@ describe('RE-USE worker remote control', () => {
     }
   });
 
-  after(() => {
-    hubProcess?.kill('SIGTERM');
-    fs.rmSync(TMP_DIR, { recursive: true, force: true });
+  after(async () => {
+    await stopProc(hubProcess);
+    rmDir(TMP_DIR);
   });
 
   test('settings: admin only, known keys and bounds only, all or nothing', async () => {
@@ -338,7 +338,11 @@ describe('worker-control: expiry (clock passed in)', () => {
     process.env.DB_PATH = path.join(DB_DIR, 'hub.db');
     wc = await import('../src/services/worker-control.js');
   });
-  after(() => fs.rmSync(DB_DIR, { recursive: true, force: true }));
+  after(async () => {
+    // worker-control opened the database of DB_DIR through src/db.js: close it, or Windows refuses to delete the file.
+    (await import('../src/db.js')).database.close();
+    rmDir(DB_DIR);
+  });
 
   test('a running test the worker stopped reporting on fails after 15 min; a pending one after 24 h', () => {
     const t0 = Date.parse('2026-11-13T18:00:00Z');

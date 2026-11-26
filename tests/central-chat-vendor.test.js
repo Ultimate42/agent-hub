@@ -3,8 +3,9 @@ import assert from 'node:assert';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import crypto from 'node:crypto';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc, rmDir } from './tmp.js';
 
 // vendor/central-chat is generated (see its README): nothing edits it by hand, the server serves exactly its modules, and the room
 // page loads them and no other completion code.
@@ -26,7 +27,7 @@ describe('vendor/central-chat is the generated copy', () => {
     const sums = JSON.parse(fs.readFileSync(new URL('CHECKSUMS.json', VENDOR), 'utf8'));
     const found = [];
     const walk = (dir, rel = '') => { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { if (e.isDirectory()) walk(path.join(dir, e.name), `${rel}${e.name}/`); else found.push(rel + e.name); } };
-    walk(VENDOR.pathname);
+    walk(fileURLToPath(VENDOR));   // not .pathname: on Windows that is /C:/...
     const extra = found.filter(f => !(f in sums) && f !== 'CHECKSUMS.json' && f !== '.chat-kit-export.json');
     assert.deepEqual(extra, []);
   });
@@ -45,9 +46,9 @@ describe('The room page and the shared chat modules', () => {
     }
     room = (await (await fetch(`${BASE_URL}/api/rooms`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Demo' }) })).json()).room_token;
   });
-  after(() => {
-    serverProcess?.kill('SIGTERM');
-    fs.rmSync(TMP_DIR, { recursive: true, force: true });
+  after(async () => {
+    await stopProc(serverProcess);
+    rmDir(TMP_DIR);
   });
 
   test('each exported module and the page modules are served as JavaScript, byte for byte', async () => {

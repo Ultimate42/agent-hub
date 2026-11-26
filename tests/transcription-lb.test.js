@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
 import { parseWorkerTokens, parseWorkerMembers } from '../src/config.js';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc, rmDir } from './tmp.js';
 
 const PORT = '4149';
 const BASE_URL = `http://localhost:${PORT}`;
@@ -53,9 +53,9 @@ describe('Transcription load balancing (worker identity, min_age, failures, shad
     aliceToken = (await json(`/api/rooms/${roomToken}/join`, { method: 'POST', body: { name: 'Alice', role: 'human' } })).data.member_token;
   });
 
-  after(() => {
-    hubProcess?.kill('SIGTERM');
-    fs.rmSync(TMP_DIR, { recursive: true, force: true });
+  after(async () => {
+    await stopProc(hubProcess);
+    rmDir(TMP_DIR);
   });
 
   test('parseWorkerTokens keeps valid name:token pairs only', () => {

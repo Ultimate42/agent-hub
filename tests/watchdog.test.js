@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 const PORT = '4135';
 const BASE_URL = `http://localhost:${PORT}`;
@@ -93,10 +93,8 @@ describe('Watchdog Tests', () => {
     member2Token = res.data.member_token;
   });
 
-  after(() => {
-    if (serverProcess) {
-      serverProcess.kill('SIGTERM');
-    }
+  after(async () => {
+    await stopProc(serverProcess);
     // Clean up test DB files
     try { fs.unlinkSync(TEST_DB_PATH); } catch {}
     try { fs.unlinkSync(TEST_DB_PATH + '-wal'); } catch {}

@@ -10,8 +10,31 @@ import path from 'node:path';
 const made = new Set();
 let armed = false;
 
+/**
+ * Removes a directory tree, retrying a few times. On Windows a file that was open a moment ago (the database of a hub
+ * that has just been stopped, a log still being flushed, an antivirus scan) stays locked for a short while and
+ * the removal fails with EBUSY / EPERM / ENOTEMPTY; Node retries these when maxRetries is set.
+ */
+export function rmDir(d) {
+  fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
+
+/**
+ * Stops a child process and waits until it has really exited, so that its files (database, logs) are released
+ * before a test removes them. A process that ignores the signal for `graceMs` is killed.
+ * Safe on a missing, already-exited or never-started process.
+ */
+export function stopProc(p, signal = 'SIGTERM', graceMs = 5000) {
+  if (!p || p.exitCode !== null || p.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* gone */ } }, graceMs);
+    p.once('exit', () => { clearTimeout(timer); resolve(); });
+    try { p.kill(signal); } catch { clearTimeout(timer); resolve(); }
+  });
+}
+
 function sweep() {
-  for (const d of made) { try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* already gone */ } }
+  for (const d of made) { try { rmDir(d); } catch { /* still locked: the OS temp cleaner will take it */ } }
   made.clear();
 }
 

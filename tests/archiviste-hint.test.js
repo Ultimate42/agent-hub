@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 const PORT = '4160';
 const MEM_PORT = 4161;
@@ -41,9 +41,9 @@ describe('Archiviste [Categorie] -> hint', () => {
     hub = spawn('node', ['src/index.js'], { env: { ...process.env, PORT, PUBLIC_URL: BASE, DB_PATH: DB }, stdio: 'pipe' });
     await until(async () => { try { return (await fetch(`${BASE}/health`)).ok; } catch { return false; } }, 20000);
   });
-  after(() => {
-    for (const p of procs) { try { p.kill('SIGKILL'); } catch {} }
-    hub?.kill('SIGTERM');
+  after(async () => {
+    for (const p of procs) await stopProc(p, 'SIGKILL');
+    await stopProc(hub);
     memServer?.close();
     for (const s of ['', '-wal', '-shm']) { try { fs.unlinkSync(DB + s); } catch {} }
   });

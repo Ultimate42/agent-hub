@@ -5,13 +5,15 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, rmDir } from './tmp.js';
 
 // the machine owner's ComfyUI workshop on a worker machine, end to end: the real launcher + worker against a real hub, a fake
 // ComfyUI for the workshop and a fake image engine for the hub's jobs. Turned on and off from the hub; while it computes
 // the machine takes no job from the hub, a running GPU job is given back without counting the attempt, and before a
 // GPU job the workshop is asked to free the card (POST /free).
-const has = (cmd) => spawnSync('sh', ['-c', `command -v ${cmd}`]).status === 0;
+// Is the program there and does it run? (not through `sh`, which is missing on Windows; a stub that only
+// opens the Microsoft Store, like the python3 alias of Windows, fails to run and counts as absent)
+const has = (cmd) => { const r = spawnSync(cmd, [cmd === 'ffmpeg' ? '-version' : '--version'], { stdio: 'ignore' }); return !r.error && r.status === 0; };
 const canRun = process.platform === 'linux' && ['python3', 'bash', 'ffmpeg', 'flock'].every(has);
 const SRC = path.join(process.cwd(), 'reuse-worker');
 const PORT = '4167';
@@ -184,7 +186,7 @@ exec ffmpeg -v error -nostdin -y -i "$IN" -af volume=0.5 -c:a pcm_s16le "$OUT"
     for (const r of runs()) { try { if (alive(r.pid)) process.kill(r.pid, 'SIGKILL'); } catch { /* gone */ } }
     hub?.kill('SIGTERM');
     if (process.env.KEEP_ATELIER_TEST) console.log('kept', tmp);
-    else if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+    else if (tmp) rmDir(tmp);
   });
 
   test('off by default; said so to the hub', async () => {

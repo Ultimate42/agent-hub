@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
 import http from 'node:http';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc, rmDir } from './tmp.js';
 
 const PORT = '4147';
 const BASE_URL = `http://localhost:${PORT}`;
@@ -65,9 +65,9 @@ describe('Shared files (attachments)', () => {
     bobToken = (await json(`/api/rooms/${roomToken}/join`, { method: 'POST', body: { name: 'Bob' } })).data.member_token;
   });
 
-  after(() => {
-    serverProcess?.kill('SIGTERM');
-    fs.rmSync(TMP_DIR, { recursive: true, force: true });
+  after(async () => {
+    await stopProc(serverProcess);
+    rmDir(TMP_DIR);
   });
 
   test('upload an image, attach it to a message, download it', async () => {
@@ -213,11 +213,14 @@ describe('Pending file sweeper', () => {
     database.db.prepare(`UPDATE attachments SET created_at = datetime('now', '-2 days')`).run();
 
     const pendingPath = attachmentPath(database.getAttachmentById(pending.id));
-    assert.strictEqual(sweepPendingFiles(24 * 3600 * 1000), 1);
-    assert.strictEqual(database.getAttachmentById(pending.id), undefined);
-    assert.ok(!fs.existsSync(pendingPath));
-    assert.ok(fs.existsSync(attachmentPath(database.getAttachmentById(used.id))));
-    database.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    try {
+      assert.strictEqual(sweepPendingFiles(24 * 3600 * 1000), 1);
+      assert.strictEqual(database.getAttachmentById(pending.id), undefined);
+      assert.ok(!fs.existsSync(pendingPath));
+      assert.ok(fs.existsSync(attachmentPath(database.getAttachmentById(used.id))));
+    } finally {
+      database.close();   // an open database file cannot be deleted on Windows
+      rmDir(dir);
+    }
   });
 });

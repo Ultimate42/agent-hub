@@ -2,7 +2,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 // get_history tells who holds the token (`you: { name, role }`): a service that receives only a member token can tell an agent from an observer.
 const PORT = '4163';
@@ -19,7 +19,7 @@ before(async () => {
   for (let i = 0; i < 40; i++) { try { if ((await fetch(BASE + '/health')).ok) return; } catch {} await new Promise((r) => setTimeout(r, 250)); }
   throw new Error('server did not start');
 });
-after(() => new Promise((res) => { proc.once('exit', res); proc.kill('SIGTERM'); }));
+after(() => stopProc(proc));
 
 test('get_history returns the name and role of the member behind the token', async () => {
   const { room_token } = await tool('create_room', { name: 'Example room' });

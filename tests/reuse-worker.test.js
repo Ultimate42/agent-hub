@@ -4,11 +4,13 @@ import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, rmDir, stopProc } from './tmp.js';
 
 // The worker program (reuse-worker/): pure functions, then the real launcher + worker against a real hub,
 // with a fake engine (ffmpeg halves the volume) so the whole loop, self-update and rollback run in seconds.
-const has = (cmd) => spawnSync('sh', ['-c', `command -v ${cmd}`]).status === 0;
+// Is the program there and does it run? (not through `sh`, which is missing on Windows; a stub that only
+// opens the Microsoft Store, like the python3 alias of Windows, fails to run and counts as absent)
+const has = (cmd) => { const r = spawnSync(cmd, [cmd === 'ffmpeg' ? '-version' : '--version'], { stdio: 'ignore' }); return !r.error && r.status === 0; };
 const canRun = process.platform === 'linux' && ['python3', 'bash', 'ffmpeg', 'flock'].every(has);
 const SRC = path.join(process.cwd(), 'reuse-worker');
 const PORT = '4156';
@@ -80,7 +82,7 @@ exec ffmpeg -v error -nostdin -y -i "$IN" -af volume=0.5 -c:a pcm_s16le "$OUT"
   after(async () => {
     try { if (launcher?.pid) process.kill(-launcher.pid, 'SIGTERM'); } catch { /* already gone */ }
     hub?.kill('SIGTERM');
-    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+    if (tmp) rmDir(tmp);
   });
 
   test('installs itself from the hub, cleans a job, the hub validates the result', async () => {
@@ -189,9 +191,9 @@ describe('launcher --fingerprint: token made locally, only its SHA-256 shown', {
     }
   });
 
-  after(() => {
-    hub?.kill('SIGTERM');
-    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+  after(async () => {
+    await stopProc(hub);
+    if (tmp) rmDir(tmp);
   });
 
   for (const l of launchers) {

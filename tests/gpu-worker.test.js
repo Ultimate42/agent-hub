@@ -5,12 +5,14 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, rmDir } from './tmp.js';
 
 // The real launcher + worker against a real hub, generating images and 3D with fake engines. The engines and model
 // files are installed exactly as on the PC: from the published catalog (same command lines), archives and files
 // fetched by URL (file://) and checked by SHA-256, under <folder>/gpu only.
-const has = (cmd) => spawnSync('sh', ['-c', `command -v ${cmd}`]).status === 0;
+// Is the program there and does it run? (not through `sh`, which is missing on Windows; a stub that only
+// opens the Microsoft Store, like the python3 alias of Windows, fails to run and counts as absent)
+const has = (cmd) => { const r = spawnSync(cmd, [cmd === 'ffmpeg' ? '-version' : '--version'], { stdio: 'ignore' }); return !r.error && r.status === 0; };
 const canRun = process.platform === 'linux' && ['python3', 'bash', 'ffmpeg', 'flock'].every(has);
 const SRC = path.join(process.cwd(), 'reuse-worker');
 const PORT = '4166';
@@ -207,7 +209,7 @@ exec ffmpeg -v error -nostdin -y -i "$IN" -af volume=0.5 -c:a pcm_s16le "$OUT"
   after(async () => {
     try { if (launcher?.pid) process.kill(-launcher.pid, 'SIGTERM'); } catch { /* already gone */ }
     hub?.kill('SIGTERM');
-    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+    if (tmp) rmDir(tmp);
   });
 
   test('announces image and 3d (3d only because enable_3d is set), nothing installed yet', async () => {

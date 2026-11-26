@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 // Coordination routes: admin-only writes must stay inside the admin's room, never crash on a
 // missing body, and never let a negative limit become "no limit".
@@ -61,8 +61,8 @@ describe('coordination', () => {
     idA1 = 1; idA2 = 2; idB1 = 3;
     await memberIds(roomA, a1);
   });
-  after(() => {
-    proc?.kill('SIGTERM');
+  after(async () => {
+    await stopProc(proc);
     for (const f of [DB, DB + '-wal', DB + '-shm']) try { fs.unlinkSync(f); } catch {}
   });
 

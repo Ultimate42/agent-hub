@@ -1,12 +1,13 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import { transcribeCmd, transcribeHttp } from '../scripts/transcribe-worker.mjs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, rmDir, stopProc } from './tmp.js';
 
+const HAS_SH = !spawnSync('sh', ['-c', 'exit 0'], { stdio: 'ignore' }).error;
 const PORT = '4148';
 const BASE_URL = `http://localhost:${PORT}`;
 const TMP_DIR = tmpDir('hub-transcribe-');
@@ -69,11 +70,11 @@ describe('Voice transcription via external worker', () => {
     aliceToken = (await json(`/api/rooms/${roomToken}/join`, { method: 'POST', body: { name: 'Alice', role: 'human' } })).data.member_token;
   });
 
-  after(() => {
-    workerProcess?.kill('SIGKILL');
-    hubProcess?.kill('SIGTERM');
+  after(async () => {
+    await stopProc(workerProcess, 'SIGKILL');
+    await stopProc(hubProcess);
     fakeWhisper?.close();
-    fs.rmSync(TMP_DIR, { recursive: true, force: true });
+    rmDir(TMP_DIR);
   });
 
   test('worker API requires the worker token', async () => {
@@ -169,7 +170,7 @@ describe('Voice transcription via external worker', () => {
     assert.ok(!fs.existsSync(seen.path), 'temp file removed after transcription');
   });
 
-  test('command mode passes the audio file path to the command', async () => {
+  test('command mode passes the audio file path to the command', { skip: !HAS_SH && 'command mode runs the command through sh, which this machine does not have' }, async () => {
     const text = await transcribeCmd(Buffer.from('abc'), { filename: 'v.webm' }, 'printf "%s|" "$(cat "$1")"; basename {file}');
     assert.strictEqual(text.trim(), 'abc|audio.webm');
   });

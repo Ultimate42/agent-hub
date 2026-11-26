@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 // MCP wait_for_messages is woken by the publication itself (no 500 ms DB polling):
 // a message posted while an agent waits reaches it at once, and a timeout answer never hides a
@@ -43,9 +43,10 @@ describe('mcp wait_for_messages (event-driven)', () => {
     a = (await rpc('join_room', { room_token: room.room_token, name: 'A' })).parsed().member_token;
     b = (await rpc('join_room', { room_token: room.room_token, name: 'B' })).parsed().member_token;
   });
-  after(() => {
-    proc?.kill('SIGTERM');
-    for (const f of [DB, DB + '-wal', DB + '-shm', process.env.DB_PATH, process.env.DB_PATH + '-wal', process.env.DB_PATH + '-shm']) try { fs.unlinkSync(f); } catch {}
+  after(async () => {
+    await stopProc(proc);
+    // The in-process import of src/db.js holds its own database open: close it, or Windows refuses to delete the file.
+    (await import('../src/db.js')).database.close();
   });
 
   test('a message posted during the wait is delivered immediately (not at the next poll tick)', async () => {

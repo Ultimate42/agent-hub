@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc, rmDir } from './tmp.js';
 
 // POST /api/rooms/:token/messages with a client_id: a repeat from the same member returns the first message instead of posting
 // twice (a client may re-send when an answer is lost, or from two tabs at once).
@@ -39,9 +39,9 @@ describe('Idempotent send (client_id)', () => {
     alice = (await api(`/api/rooms/${room}/join`, { method: 'POST', body: { name: 'Alice' } })).data.member_token;
     bob = (await api(`/api/rooms/${room}/join`, { method: 'POST', body: { name: 'Bob' } })).data.member_token;
   });
-  after(() => {
-    serverProcess?.kill('SIGTERM');
-    fs.rmSync(TMP_DIR, { recursive: true, force: true });
+  after(async () => {
+    await stopProc(serverProcess);
+    rmDir(TMP_DIR);
   });
 
   test('the same client_id twice: 201 then 200 with the same message, stored once', async () => {

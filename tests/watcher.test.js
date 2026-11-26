@@ -7,7 +7,7 @@ import os from 'node:os';
 import fs from 'node:fs';
 import { until } from './runner-helpers.js';
 import { Watcher, buildConfig, parseArgs, statusOf, generateService, splitArgs, shouldWake } from '../client/hub-watch.mjs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, rmDir, stopProc } from './tmp.js';
 
 const PORT = '4193';
 const BASE = `http://localhost:${PORT}`;
@@ -23,7 +23,7 @@ const startHub = async () => {
   hub = spawn('node', ['src/index.js'], { cwd: path.resolve(import.meta.dirname, '..'), env: { ...process.env, PORT, PUBLIC_URL: BASE, DB_PATH: path.join(TMP, 'hub.db') }, stdio: 'ignore' });
   await until(async () => { try { return (await fetch(`${BASE}/health`)).ok; } catch { return false; } }, 15000);
 };
-const stopHub = () => new Promise((r) => { hub.once('exit', r); hub.kill('SIGTERM'); });
+const stopHub = () => stopProc(hub);
 
 // faux `claude` : journalise argv + stdin ; échoue tant que le fichier FAIL existe ; dort si SLOW existe
 const fake = path.join(TMP, 'fakeclaude.mjs');
@@ -56,7 +56,7 @@ describe('watcher contre un vrai hub (DB temporaire)', () => {
     const m = await unread('Agent');
     if (m.length) await api(`/api/rooms/${roomToken}/ack`, 'POST', { up_to_id: m.at(-1).id }, tokens.Agent);
   });
-  after(async () => { if (hub && hub.exitCode === null) await stopHub(); fs.rmSync(TMP, { recursive: true, force: true }); });
+  after(async () => { await stopHub(); rmDir(TMP); });
 
   test('claude-code : réveil < 5 s, --resume, stdin, ack après succès, regroupement, retry après échec', async () => {
     // claude-bin = node ; args = fake script ; on vérifie surtout que --resume/-p sont passés derrière

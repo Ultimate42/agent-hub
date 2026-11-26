@@ -5,7 +5,7 @@ import { createServer } from 'http';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 const PORT = '4136';
 const BASE_URL = `http://localhost:${PORT}`;
@@ -128,10 +128,8 @@ describe('Wake Targets Tests', () => {
     member2Token = res.data.member_token;
   });
 
-  after(() => {
-    if (serverProcess) {
-      serverProcess.kill('SIGTERM');
-    }
+  after(async () => {
+    await stopProc(serverProcess);
     if (webhookServer) {
       webhookServer.close();
     }

@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 const PORT = '4131';
 const BASE_URL = `http://localhost:${PORT}`;
@@ -82,10 +82,8 @@ describe('Members List Dedup and Presence Tests', () => {
     console.log('Server started for members-dedup tests');
   });
 
-  after(() => {
-    if (serverProcess) {
-      serverProcess.kill('SIGTERM');
-    }
+  after(async () => {
+    await stopProc(serverProcess);
     // Clean up test DB files
     try { fs.unlinkSync(TEST_DB_PATH); } catch {}
     try { fs.unlinkSync(TEST_DB_PATH + '-wal'); } catch {}

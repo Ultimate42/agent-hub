@@ -223,7 +223,8 @@ describe('WebSocket routing and machines', () => {
       await pc.ws.next((m) => m.t === 'welcome');
       fs.writeFileSync(file + '.new', JSON.stringify({ machines: { 'old-pc': { token_sha256: sha(MACHINE_TOKEN) } } }), { mode: 0o000 });
       fs.renameSync(file + '.new', file);   // as if written by another user
-      const unreadable = process.getuid?.() === 0 ? null : await Promise.race([pc.ws.closed, wait(3000).then(() => 'still open')]);
+      // a file with mode 0 stays readable for its owner on Windows (and for root): nothing to observe there
+      const unreadable = process.getuid?.() === 0 || process.platform === 'win32' ? null : await Promise.race([pc.ws.closed, wait(3000).then(() => 'still open')]);
       if (unreadable !== null) assert.strictEqual(unreadable, 4003, 'live connection closed');
       if (unreadable !== null) assert.strictEqual((await open('/machines/ws', MACHINE_TOKEN)).status, 401);
       fs.rmSync(file); fs.mkdirSync(file);   // a folder instead of the file

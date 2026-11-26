@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert';
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { search, createServer, defaultDir } from '../client/hub-historique.mjs';
@@ -105,7 +106,7 @@ test('MCP stdio: initialize, tools/list, tools/call, over a real process', async
   await mcpRoundTrip();
 });
 test('MCP stdio: robust to JSON that is not a request, client responses, and end of input', async () => {
-  const bin = new URL('../client/hub-historique.mjs', import.meta.url).pathname;
+  const bin = fileURLToPath(new URL('../client/hub-historique.mjs', import.meta.url));
   const run = (input) => new Promise((res) => { const p = spawn('node', [bin, '--dir', dir], { stdio: ['pipe', 'pipe', 'pipe'] }); let o = '', e = '';
     p.stdout.on('data', (c) => o += c); p.stderr.on('data', (c) => e += c); p.on('close', (code) => res({ o, e, code })); p.stdin.end(input); });
   const r = await run('null\n123\n[1]\n{"jsonrpc":"2.0","id":9,"result":{}}\n{"jsonrpc":"2.0","id":5,"method":"ping"}\n');
@@ -125,7 +126,7 @@ test('a file truncated during the read ends cleanly', async () => {
   try { const r = await search({ q: 'needle-t' }, { dir: d }); assert.equal(r.found, 0); } finally { fs.promises.open = orig; }
 });
 async function mcpRoundTrip() {
-  const p = spawn('node', [new URL('../client/hub-historique.mjs', import.meta.url).pathname, '--dir', dir], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const p = spawn('node', [fileURLToPath(new URL('../client/hub-historique.mjs', import.meta.url)), '--dir', dir], { stdio: ['pipe', 'pipe', 'inherit'] });
   const out = []; let buf = ''; p.stdout.on('data', (c) => { buf += c; let i; while ((i = buf.indexOf('\n')) >= 0) { out.push(JSON.parse(buf.slice(0, i))); buf = buf.slice(i + 1); } });
   const send = (o) => p.stdin.write(JSON.stringify(o) + '\n');
   send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } } });

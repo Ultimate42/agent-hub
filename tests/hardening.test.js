@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import WebSocket from 'ws';
 import Database from 'better-sqlite3';
 import { isPrivateHost, isLoopbackIp } from '../src/utils/net.js';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 // Never touch the production DB: point any in-process import at a temp file
 process.env.DB_PATH = path.join(tmpDir('hub-test-'), 'hub.db');
@@ -55,9 +55,10 @@ describe('hardening', () => {
     }
     throw new Error('server did not start');
   });
-  after(() => {
-    proc?.kill('SIGTERM');
-    for (const f of [DB, DB + '-wal', DB + '-shm', process.env.DB_PATH, process.env.DB_PATH + '-wal', process.env.DB_PATH + '-shm']) try { fs.unlinkSync(f); } catch {}
+  after(async () => {
+    await stopProc(proc);
+    // The in-process import of src/db.js holds its own database open: close it, or Windows refuses to delete the file.
+    (await import('../src/db.js')).database.close();
   });
 
   test('REST and MCP messages are pushed to WebSocket clients', async () => {

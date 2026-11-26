@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc, rmDir } from './tmp.js';
 
 // The room page in a real Chromium (phone 390x844, then 390x500 with the keyboard open): "@" offers the members, a mention is
 // coloured by the member it names, and a message written with the network cut leaves once, by itself, when it is back (also when
@@ -47,8 +47,8 @@ describe('Room page: "@" completion, coloured mentions, send queue (real browser
   });
   after(async () => {
     await browser?.close();
-    server?.kill('SIGTERM');
-    fs.rmSync(TMP_DIR, { recursive: true, force: true });
+    await stopProc(server);
+    rmDir(TMP_DIR);
   });
 
   test('mentions are coloured by the member they name, stronger for the reader, and left alone in code and addresses', async () => {

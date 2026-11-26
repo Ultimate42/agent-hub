@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
 import http from 'node:http';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc, rmDir } from './tmp.js';
 
 const PORT = '4151';
 const BASE_URL = `http://localhost:${PORT}`;
@@ -73,9 +73,9 @@ describe('RE-USE cleaning queue', () => {
     }
   });
 
-  after(() => {
-    hubProcess?.kill('SIGTERM');
-    fs.rmSync(TMP_DIR, { recursive: true, force: true });
+  after(async () => {
+    await stopProc(hubProcess);
+    rmDir(TMP_DIR);
   });
 
   test('tokens: none, wrong, and wrong role are refused', async () => {
@@ -390,8 +390,8 @@ describe('RE-USE queue disabled', () => {
         assert.strictEqual((await fetch(`http://localhost:4152${p}`, { headers: { Authorization: 'Bearer whatever-0123456789' } })).status, 404);
       }
     } finally {
-      hub.kill('SIGTERM');
-      fs.rmSync(tmp, { recursive: true, force: true });
+      await stopProc(hub);
+      rmDir(tmp);
     }
   });
 });
@@ -418,8 +418,8 @@ describe('RE-USE queue storage cap', () => {
       await fetch('http://localhost:4157/api/reuse/batches/cap', { method: 'DELETE', headers: { Authorization: `Bearer ${ADMIN}` } });
       assert.strictEqual(await post('b.flac'), 201);
     } finally {
-      hub.kill('SIGTERM');
-      fs.rmSync(tmp, { recursive: true, force: true });
+      await stopProc(hub);
+      rmDir(tmp);
     }
   });
 });
@@ -428,7 +428,7 @@ describe('RE-USE queue hardening', () => {
   const P = '4158';
   const URL_ = `http://localhost:${P}`;
   const MAX_FILE = 4096;
-  let tmp, reuseDir, workerDir, hub;
+  let tmp, reuseDir, workerDir, hub, linkMade = false;
   const startHub = async () => {
     hub = spawn('node', ['src/index.js'], {
       cwd: process.cwd(), stdio: 'ignore',
@@ -445,9 +445,7 @@ describe('RE-USE queue hardening', () => {
     assert.fail('hub did not start');
   };
   const stopHub = async () => {
-    const gone = new Promise(r => hub.once('exit', r));
-    hub.kill('SIGTERM');
-    await gone;
+    await stopProc(hub);
   };
   const http = async (p, { method = 'GET', token, body, headers = {} } = {}) => {
     const res = await fetch(URL_ + p, { method, headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers }, body });
@@ -469,13 +467,15 @@ describe('RE-USE queue hardening', () => {
     fs.mkdirSync(workerDir);
     fs.writeFileSync(path.join(workerDir, 'reuse_worker.py'), 'print("v1")\n');
     fs.writeFileSync(path.join(tmp, 'outside.txt'), 'not part of the worker program');
-    fs.symlinkSync(path.join(tmp, 'outside.txt'), path.join(workerDir, 'linked.txt'));
+    // Creating a symbolic link on Windows needs a privilege (administrator or developer mode): without it only the
+    // test of the link itself is skipped, the rest of the suite does not depend on it.
+    try { fs.symlinkSync(path.join(tmp, 'outside.txt'), path.join(workerDir, 'linked.txt')); linkMade = true; } catch (e) { if (process.platform !== 'win32' || e.code !== 'EPERM') throw e; }
     await startHub();
   });
 
   after(async () => {
-    hub?.kill('SIGTERM');
-    fs.rmSync(tmp, { recursive: true, force: true });
+    await stopProc(hub);
+    rmDir(tmp);
   });
 
   test('the token is checked before the body is read: no token, no upload held in memory', async () => {
@@ -534,7 +534,8 @@ describe('RE-USE queue hardening', () => {
     assert.strictEqual((await claim()).data.job, null, 'before the fix the same job came back at every poll');
   });
 
-  test('worker program: a symbolic link is never published', async () => {
+  test('worker program: a symbolic link is never published', async (t) => {
+    if (!linkMade) return t.skip('a symbolic link cannot be created on Windows without privilege');
     const manifest = (await http('/api/reuse/worker/manifest', { token: AMD })).data;
     assert.deepStrictEqual(manifest.files.map(f => f.name), ['reuse_worker.py']);
     assert.strictEqual((await http('/api/reuse/worker/files/linked.txt', { token: AMD })).status, 404);
@@ -600,10 +601,10 @@ describe('RE-USE portable Python fallback', () => {
     assert.fail('hub did not start');
   });
 
-  after(() => {
-    hub?.kill('SIGTERM');
+  after(async () => {
+    await stopProc(hub);
     origin?.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    rmDir(tmp);
   });
 
   test('needs a RE-USE token, and a published Windows launcher', async () => {
@@ -686,9 +687,9 @@ describe('RE-USE tokens declared by fingerprint', () => {
     }
   });
 
-  after(() => {
-    hub?.kill('SIGTERM');
-    if (tmp) fs.rmSync(tmp, { recursive: true, force: true });
+  after(async () => {
+    await stopProc(hub);
+    if (tmp) rmDir(tmp);
   });
 
   const claim = async (token) => (await fetch(`${URL_}/api/reuse/next`, {

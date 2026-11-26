@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
 import Database from 'better-sqlite3';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 const PORT = '4147';
 const BASE = `http://localhost:${PORT}`;
@@ -41,7 +41,7 @@ async function ready() {
   }
   throw new Error('server did not start');
 }
-const stop = (p) => new Promise((res) => { p.once('exit', res); p.kill('SIGTERM'); });
+const stop = (p) => stopProc(p);
 
 describe('Server-side read cursor', () => {
   before(async () => {

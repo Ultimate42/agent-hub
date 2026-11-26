@@ -6,7 +6,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { decideWake, agentStreak, normalizePolicy, effectivePolicy, WAKE_POLICIES } from '../src/wake-policy.js';
 import { until } from './runner-helpers.js';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc, rmDir } from './tmp.js';
 
 const me = { id: 1, name: 'Alice' };
 const msg = (o = {}) => ({ author_id: 2, author: 'Bob', author_role: 'agent', content: 'hello', type: 'message', ...o });
@@ -110,7 +110,7 @@ describe('wake policy API (temporary DB)', () => {
       tok[n] = (await api(`/api/rooms/${roomToken}/join`, 'POST', { name: n, role })).body.member_token;
     }
   });
-  after(() => { hub?.kill('SIGTERM'); fs.rmSync(TMP, { recursive: true, force: true }); });
+  after(async () => { await stopProc(hub); rmDir(TMP); });
 
   test('default policy, change, validation, journal', async () => {
     let r = await api('/api/members/wake-policy', 'GET', null, tok.Alice);

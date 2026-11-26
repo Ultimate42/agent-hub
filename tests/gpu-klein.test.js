@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc, rmDir } from './tmp.js';
 
 // FLUX 3 Klein through POST /api/gpu/jobs: reference images (validation, storage, worker download) and the machines
 // that may take such a job (they announce the model: it needs ComfyUI installed, not only the image engine).
@@ -63,9 +63,9 @@ describe('FLUX 3 Klein: references and model announcement', () => {
     }
   });
 
-  after(() => {
-    hubProcess?.kill('SIGTERM');
-    fs.rmSync(TMP_DIR, { recursive: true, force: true });
+  after(async () => {
+    await stopProc(hubProcess);
+    rmDir(TMP_DIR);
   });
 
   test('refused (409) while no machine announces the model, even if one offers "image"', async () => {

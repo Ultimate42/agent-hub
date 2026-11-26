@@ -5,7 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
 import { until } from './runner-helpers.js';
-import { tmpDir } from './tmp.js';
+import { tmpDir, rmDir, stopProc } from './tmp.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const PORT = '4188';
@@ -42,7 +42,7 @@ describe('client CLI', () => {
     fs.writeFileSync(path.join(TMP, 'room.tok'), roomToken);
     fs.writeFileSync(path.join(TMP, 'bob.tok'), `member_token=${bob}\n`);
   });
-  after(async () => { hub?.kill('SIGTERM'); await new Promise((r) => setTimeout(r, 200)); fs.rmSync(TMP, { recursive: true, force: true }); });
+  after(async () => { await stopProc(hub); rmDir(TMP); });
 
   test('--join cree le fichier token ; send puis listen --once recoit et ack (2e appel vide)', () => {
     const mf = path.join(TMP, 'ann.tok');

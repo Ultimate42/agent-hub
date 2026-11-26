@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 const PORT = '4150';
 const MEM_PORT = 4151;
@@ -84,9 +84,9 @@ describe('Archiviste reliability', () => {
     firstId = 2; // ids of later messages are >= 2
   });
 
-  after(() => {
-    for (const p of procs) { try { p.kill('SIGKILL'); } catch {} }
-    hub?.kill('SIGTERM');
+  after(async () => {
+    for (const p of procs) await stopProc(p, 'SIGKILL');
+    await stopProc(hub);
     memServer?.close();
     for (const s of ['', '-wal', '-shm']) { try { fs.unlinkSync(DB + s); } catch {} }
   });

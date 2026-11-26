@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc, rmDir } from './tmp.js';
 
 // GPU jobs (image, 3D) through the hub: member tokens, catalog validation, sharing the RE-USE workers and schedule.
 const PORT = '4161';
@@ -90,9 +90,9 @@ describe('GPU jobs (image, 3D) on the RE-USE workers', () => {
     outsider = await join(room2, 'Stranger');
   });
 
-  after(() => {
-    hubProcess?.kill('SIGTERM');
-    fs.rmSync(TMP_DIR, { recursive: true, force: true });
+  after(async () => {
+    await stopProc(hubProcess);
+    rmDir(TMP_DIR);
   });
 
   test('authentication: member token of an allowed room, admin; others refused', async () => {
@@ -455,9 +455,19 @@ describe('GPU jobs (image, 3D) on the RE-USE workers', () => {
 });
 
 // Proportion kept when a side leaves the catalog range (direct, no server)
-describe('normalizeRequest: width x height keep their proportion', async () => {
-  const { normalizeRequest } = await import('../src/services/gpu-jobs.js');
+describe('normalizeRequest: width x height keep their proportion', () => {
+  let normalizeRequest;
   const catalog = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'reuse-worker', 'gpu-catalog.json'), 'utf8'));
+  before(async () => {
+    // gpu-jobs.js opens the hub database when it is imported: give it a temporary one, never the data folder.
+    const prev = process.env.DB_PATH;
+    process.env.DB_PATH = path.join(tmpDir('hub-gpu-norm-'), 'hub.db');
+    try { ({ normalizeRequest } = await import('../src/services/gpu-jobs.js')); } finally {
+      if (prev === undefined) delete process.env.DB_PATH; else process.env.DB_PATH = prev;
+    }
+  });
+  // close it again: an open database file cannot be deleted on Windows
+  after(async () => { (await import('../src/db.js')).database.close(); });
   const run = (model, extra) => normalizeRequest({ model, prompt: 'x', ...extra }, catalog);
   const wh = (r) => [r.params.width, r.params.height];
 

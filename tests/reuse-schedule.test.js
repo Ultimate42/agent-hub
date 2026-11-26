@@ -2,7 +2,7 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, rmDir } from './tmp.js';
 
 // Worker schedules of the RE-USE queue (src/services/reuse-schedule.js): pure window arithmetic on the
 // wall clock of a timezone, then the file the hub reads them from. The refusal to serve a job outside
@@ -15,7 +15,7 @@ const FILE = path.join(TMP_DIR, 'reuse', 'schedules.json');
 
 let S;
 before(async () => { S = await import('../src/services/reuse-schedule.js'); });
-after(() => fs.rmSync(TMP_DIR, { recursive: true, force: true }));
+after(() => rmDir(TMP_DIR));
 
 // An evening-and-weekend machine: weekdays 20:00 to 08:00 the next morning, and the whole weekend
 // (Friday 20:00 to Monday 08:00), Paris time.

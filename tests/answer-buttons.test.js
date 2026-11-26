@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc, rmDir } from './tmp.js';
 import { normalizeButtons, withButtons, markerOf } from '../src/utils/answer-buttons.js';
 
 // `buttons` on a message: the text ends with the ```central block that the Central app draws as answer buttons.
@@ -77,9 +77,9 @@ describe('answer buttons (hub)', () => {
     human = (await api(`/api/rooms/${room}/join`, { method: 'POST', body: { name: 'Bob', role: 'human', admin_token: made.admin_token } })).data.member_token;
     alice = (await api(`/api/rooms/${room}/join`, { method: 'POST', body: { name: 'Alice' } })).data.member_token;
   });
-  after(() => {
-    serverProcess?.kill('SIGTERM');
-    fs.rmSync(TMP_DIR, { recursive: true, force: true });
+  after(async () => {
+    await stopProc(serverProcess);
+    rmDir(TMP_DIR);
   });
 
   test('POST with buttons: true stores the question and the block, readable in the history', async () => {

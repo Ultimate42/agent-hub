@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
 import WebSocket from 'ws';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc, rmDir } from './tmp.js';
 
 const PORT = '4149';
 const BASE_URL = `http://localhost:${PORT}`;
@@ -52,9 +52,9 @@ describe('Edit, delete, reactions, search, export, live directive', () => {
     bob = (await api(`/api/rooms/${roomToken}/join`, { method: 'POST', body: { name: 'Bob' } })).data.member_token;
   });
 
-  after(() => {
-    serverProcess?.kill('SIGTERM');
-    fs.rmSync(TMP_DIR, { recursive: true, force: true });
+  after(async () => {
+    await stopProc(serverProcess);
+    rmDir(TMP_DIR);
   });
 
   test('edit: only the author, marked edited, visible in reads', async () => {

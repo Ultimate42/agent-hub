@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 // Repository root (tests must run from any checkout, not only the VPS path)
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -84,10 +84,8 @@ describe('AI Guide Routes', () => {
     }
   });
 
-  after(() => {
-    if (serverProcess) {
-      serverProcess.kill('SIGTERM');
-    }
+  after(async () => {
+    await stopProc(serverProcess);
     // Clean up test DB files
     try { fs.unlinkSync(TEST_DB_PATH); } catch {}
     try { fs.unlinkSync(TEST_DB_PATH + '-wal'); } catch {}

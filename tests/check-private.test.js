@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { tmpDir } from './tmp.js';
+import { tmpDir, rmDir } from './tmp.js';
 
 // scripts/check-private.mjs on a throw-away repository, with an invented list of motifs (the real list lives outside the repository).
 // With HUB_PRIVATE_MOTIFS set (a maintainer's machine) the last test also checks this very repository.
@@ -12,6 +12,7 @@ const WORK = tmpDir('hub-private-');
 const REPO = path.join(WORK, 'repo');
 const LIST = path.join(WORK, 'motifs.txt');
 const ALLOW = path.join(WORK, 'allow.txt');
+const NO_HOOKS = path.join(WORK, 'no-hooks');   // an empty place for git hooks (/dev/null does not exist on Windows)
 // the witness texts are built here, as in the script
 const witness = ['export', 'witness', '7f3a'].join('-');
 const accented = ['export', 'witness'].join('-') + 'é';
@@ -23,7 +24,7 @@ const run = (args, { cwd = REPO, env = {} } = {}) => {
   const r = spawnSync(process.execPath, [SCRIPT, ...args], { cwd, env: e, encoding: 'utf8' });
   return { code: r.status, out: r.stdout, err: r.stderr };
 };
-const git = (...args) => { const r = spawnSync('git', ['-C', REPO, '-c', 'user.name=Test Person', '-c', 'user.email=person@example.com', '-c', 'core.hooksPath=/dev/null', ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
+const git = (...args) => { const r = spawnSync('git', ['-C', REPO, '-c', 'user.name=Test Person', '-c', 'user.email=person@example.com', '-c', `core.hooksPath=${NO_HOOKS}`, ...args], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
 const write = (name, text) => { fs.mkdirSync(path.dirname(path.join(REPO, name)), { recursive: true }); fs.writeFileSync(path.join(REPO, name), text); };
 
 describe('check-private: refuses what holds a private motif', () => {
@@ -35,7 +36,7 @@ describe('check-private: refuses what holds a private motif', () => {
     write('README.md', 'A neutral readme. Mail alice@example.com is fine.\n');
     git('add', '-A'); git('commit', '-q', '-m', 'Initial commit');
   });
-  after(() => fs.rmSync(WORK, { recursive: true, force: true }));
+  after(() => rmDir(WORK));
 
   test('a clean repository passes, and says how much it looked at', () => {
     const r = run(['--tree', '--require-motifs'], { env: { HUB_PRIVATE_MOTIFS: LIST } });
@@ -121,7 +122,7 @@ describe('check-private: refuses what holds a private motif', () => {
     git('add', '-A'); git('commit', '-q', '-m', 'Add a thing');
     git('rm', '-q', 'leak.js'); git('commit', '-q', '-m', 'Remove it');
     write('b.txt', 'b\n'); git('add', '-A');
-    spawnSync('git', ['-C', REPO, '-c', 'user.name=Marcel Dupont', '-c', 'user.email=person@example.com', '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'Mention plugh here'], { encoding: 'utf8' });
+    spawnSync('git', ['-C', REPO, '-c', 'user.name=Marcel Dupont', '-c', 'user.email=person@example.com', '-c', `core.hooksPath=${NO_HOOKS}`, 'commit', '-q', '-m', 'Mention plugh here'], { encoding: 'utf8' });
     const r = run(['--history', '--require-motifs'], { env: { HUB_PRIVATE_MOTIFS: LIST } });
     assert.equal(r.code, 1);
     assert.match(r.out, /commit [0-9a-f]{7} added lines:1  personal motif #1/, 'the removed line is still in the history');

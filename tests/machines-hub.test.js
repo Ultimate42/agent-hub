@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import WebSocket from 'ws';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 const PORT = '4187';
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -39,7 +39,7 @@ describe('machines in the real hub', () => {
     for (let i = 0; i < 60; i++) { try { if ((await fetch(BASE + '/health')).ok) return; } catch {} await new Promise((r) => setTimeout(r, 250)); }
     throw new Error('hub did not start');
   });
-  after(() => proc?.kill());
+  after(() => stopProc(proc));
 
   test('/ws is still answered by the rooms handler; the machines endpoint and a 404 sit next to it', async () => {
     const room = new WebSocket(`ws://127.0.0.1:${PORT}/ws?token=not-a-member-token`);

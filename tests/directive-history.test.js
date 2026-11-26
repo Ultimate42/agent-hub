@@ -3,7 +3,7 @@ import assert from 'node:assert';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 const PORT = '4132';
 const BASE_URL = `http://localhost:${PORT}`;
@@ -60,10 +60,8 @@ describe('Directive History Tests', () => {
     console.log('Server started');
   });
 
-  after(() => {
-    if (serverProcess) {
-      serverProcess.kill('SIGTERM');
-    }
+  after(async () => {
+    await stopProc(serverProcess);
     try { fs.unlinkSync(TEST_DB_PATH); } catch {}
     try { fs.unlinkSync(TEST_DB_PATH + '-wal'); } catch {}
     try { fs.unlinkSync(TEST_DB_PATH + '-shm'); } catch {}

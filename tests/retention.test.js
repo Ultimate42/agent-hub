@@ -2,7 +2,7 @@ import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, rmDir } from './tmp.js';
 
 const DIR = tmpDir('hub-retention-');
 const DAY = 24 * 3600 * 1000;
@@ -35,8 +35,8 @@ describe('Room retention', () => {
   });
 
   after(() => {
-    database.close();
-    fs.rmSync(DIR, { recursive: true, force: true });
+    database.close();   // an open database file cannot be deleted on Windows
+    rmDir(DIR);
   });
 
   test('migration: rooms 7, 8, 9 never expire, others keep the default', () => {

@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import WebSocket from 'ws';
 import path from 'node:path';
 import fs from 'node:fs';
-import { tmpDir } from './tmp.js';
+import { tmpDir, stopProc } from './tmp.js';
 
 // JOIN_GUIDE promises: "Rejoining invalidates all old connections using the previous token".
 // Live WebSocket sockets, REST long-polls and MCP wait_for_messages opened with the old token must
@@ -56,8 +56,8 @@ describe('session revocation', () => {
       await new Promise(r => setTimeout(r, 250));
     }
   });
-  after(() => {
-    proc?.kill('SIGTERM');
+  after(async () => {
+    await stopProc(proc);
     for (const f of [DB, DB + '-wal', DB + '-shm']) try { fs.unlinkSync(f); } catch {}
   });
 

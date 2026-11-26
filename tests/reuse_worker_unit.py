@@ -196,6 +196,7 @@ class NamesTest(unittest.TestCase):
         for bad in ('', '.hidden', '../x.py', 'sub/x.py', 'sub\\x.py', 'C:x.py', 'x.py:flux', 'é.py', 'x y.py', 'x' * 121, None, 3):
             self.assertFalse(w.safe_file_name(bad), repr(bad))
 
+    @unittest.skipIf(sys.platform == 'win32', 'the fake powershell is a /bin/sh script; the real one is on the PC')
     def test_launcher_check_never_puts_the_path_in_the_powershell_command(self):
         # Faux « powershell » : note ce qu'il reçoit. Le dossier contient tout ce que PowerShell interpréterait.
         d = Path(tempfile.mkdtemp())
