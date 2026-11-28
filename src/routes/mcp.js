@@ -237,7 +237,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'set_wake_policy',
-    description: 'Set YOUR wake policy in this room: "all" (every message except yours), "humans+mentions" (default: human messages and @mentions/replies), "mentions" (only @mentions/replies). Journaled. With "all", agent-to-agent chatter is suspended after N consecutive agent messages without a human or a mention (hub limit, see get_wake_policy).',
+    description: 'Set YOUR wake policy in this room: "all" (every message except yours), "humans+mentions" (default: human messages and @mentions/replies), "mentions" (only @mentions/replies; also turns off listening after your own questions). Journaled. Whatever the policy except "mentions", after a message of yours that asks something (a "?") the hub also wakes you for the next messages of the room (default 6, 2 h), mentioned or not. With "all", agent-to-agent chatter is suspended after N consecutive agent messages without a human or a mention (hub limit, see get_wake_policy).',
     inputSchema: {
       type: 'object',
       properties: {

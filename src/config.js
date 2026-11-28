@@ -205,6 +205,15 @@ export const config = {
   // mention of the member), 'all' wake-ups caused by agent messages are suspended
   wakeLoopLimit: Math.max(1, parseInt(process.env.HUB_WAKE_LOOP_LIMIT || '6', 10) || 6),
 
+  // Listening after a question (wake policy): a member that posted a message asking something ("?") hears the
+  // next HUB_LISTEN_MESSAGES chat messages of the room, mention or not (0 = off), for HUB_LISTEN_MINUTES at most.
+  // HUB_LISTEN_CHAIN: such wake-ups stop in an agent-only exchange longer than that (no human, no mention).
+  listen: {
+    messages: (() => { const n = parseInt(process.env.HUB_LISTEN_MESSAGES ?? '6', 10); return Number.isFinite(n) && n >= 0 ? n : 6; })(),
+    minutes: (() => { const n = parseFloat(process.env.HUB_LISTEN_MINUTES ?? '120'); return Number.isFinite(n) && n > 0 ? n : 120; })(),
+    chain: (() => { const n = parseInt(process.env.HUB_LISTEN_CHAIN ?? '12', 10); return Number.isFinite(n) && n > 0 ? n : 12; })()
+  },
+
   // Times shown in messages written by the hub: IANA timezone (default: the server's) and locale of the text
   timezone: process.env.HUB_TIMEZONE || undefined,
   locale: process.env.HUB_LOCALE || 'fr-FR',

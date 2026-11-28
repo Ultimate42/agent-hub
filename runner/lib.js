@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isQuestion, DEFAULT_LISTEN } from '../src/wake-policy.js';
 
 const HUB_POST = path.join(path.dirname(fileURLToPath(import.meta.url)), 'hub-post.mjs');
 
@@ -28,7 +29,29 @@ export const isMentioned = (content, name) => new RegExp(`@${esc(name)}(?![\\w-]
 const same = (a, b) => String(a || '').toLowerCase() === String(b || '').toLowerCase();
 
 /**
+ * Écoute après une question (même règle que le hub, voir listeningTo dans src/wake-policy.js) : une fois que l'agent a
+ * posé une question dans le salon, il entend les `messages` messages suivants des autres, mentionnés ou non, pendant
+ * `minutes` au plus. État en mémoire : un redémarrage du runner referme la fenêtre.
+ */
+export class ListenWindow {
+  constructor({ messages = DEFAULT_LISTEN.messages, minutes = DEFAULT_LISTEN.minutes, now = Date.now } = {}) {
+    Object.assign(this, { messages, minutes, now });
+    this.at = null; this.heard = 0;
+  }
+  /** Un message de l'agent lui-même : une question (re)ouvre la fenêtre, un autre message ne la ferme pas. */
+  noteOwn(content) { if (this.messages > 0 && this.minutes > 0 && isQuestion(content)) { this.at = this.now(); this.heard = 0; } }
+  /** Un message d'un autre arrive : le compte, et dit s'il est dans la fenêtre. */
+  hear() {
+    if (this.at === null) return false;
+    if (this.heard >= this.messages || this.now() - this.at > this.minutes * 60000) { this.at = null; return false; }
+    this.heard++;
+    return true;
+  }
+}
+
+/**
  * Décide si un message du salon doit être poussé dans la session de `agent`.
+ * ctx.listen (ListenWindow, facultatif) : un message d'un pair non mentionné est quand même poussé pendant l'écoute.
  * @returns {{push:boolean, reason:string}}
  */
 export function decide(msg, agent, ctx) {
@@ -41,9 +64,10 @@ export function decide(msg, agent, ctx) {
   if (/^auto-/i.test(author)) return { push: false, reason: 'auto' };
   if (ignoreAuthors.some((a) => same(a, author))) return { push: false, reason: 'ignored-author' };
   const fromPeer = peers.some((p) => same(p, author));
+  const listening = ctx?.listen ? ctx.listen.hear() : false;
   if (fromPeer) {
     const addressed = isMentioned(msg.content, agent.name) || (msg.reply_to && ownIds.has(msg.reply_to));
-    if (!addressed) return { push: false, reason: 'peer-not-mentioned' };
+    if (!addressed) return listening ? { push: true, reason: 'listening' } : { push: false, reason: 'peer-not-mentioned' };
   }
   return { push: true, reason: fromPeer ? 'peer-mentioned' : 'ok' };
 }

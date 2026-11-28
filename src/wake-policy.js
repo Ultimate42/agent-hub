@@ -6,6 +6,10 @@ import { isMentioned } from './utils/mentions.js';
 export const WAKE_POLICIES = ['all', 'humans+mentions', 'mentions'];
 export const DEFAULT_WAKE_POLICY = 'humans+mentions';
 export const DEFAULT_LOOP_LIMIT = 6;
+// Listening after a question: a member who asked a question hears the next `messages` chat messages of the
+// room (mention or not) for `minutes` at most. `chain` bounds an agent-only exchange (no human message,
+// no mention of the member) in which listening may keep waking the member.
+export const DEFAULT_LISTEN = Object.freeze({ messages: 6, minutes: 120, chain: 12 });
 // Roles whose messages count as "a human spoke" (resets the anti-loop counter, wakes humans+mentions)
 export const HUMAN_ROLES = ['human'];
 // Hub-internal authors: never wake anybody
@@ -54,15 +58,64 @@ export function agentStreak(message, member, recent = [], limit = DEFAULT_LOOP_L
 }
 
 /**
+ * Does `content` ask something? A "?" that is really punctuation: outside code (fences, `inline`), outside a
+ * URL, outside a quoted line ("> ..." is somebody else's text) and not glued to the next character
+ * (`a?b`, `?id=3`, `x ?? y`). Also the full-width "？". Imperative requests without a "?" are not detected.
+ */
+export function isQuestion(content) {
+  if (typeof content !== 'string' || !content) return false;
+  const text = content
+    .replace(/```[\s\S]*?(```|$)/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
+    .replace(/^[ \t]*>.*$/gm, ' ')
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, ' ');
+  return /(?<![?？])[?？](?=$|[\s)\]}"'»”’*_~.,;:!])/m.test(text);
+}
+
+const timeOf = (m) => (Number.isFinite(m?.t) ? m.t : NaN);
+const isChat = (m) => !isSystemAuthor(m.author) && WAKE_TYPES.has(m.type || 'message');
+const isOwn = (m, member) => (m.author_id != null && m.author_id === member.id)
+  || (m.author && String(m.author).trim().toLowerCase() === String(member.name).trim().toLowerCase());
+
+/**
+ * Is `member` still listening for `message` because of a question of their own? True when, going back from
+ * `message`, the member's latest question is followed by fewer than `listen.messages` other chat messages
+ * (the member's own messages and system ones do not count) and is at most `listen.minutes` old.
+ * `recent` = messages before `message`, NEWEST FIRST ({id, author_id, author, content, type, t = epoch ms}).
+ * Returns the question's id (or true when the history carries no ids), else false.
+ */
+export function listeningTo({ message, member, recent = [], listen = DEFAULT_LISTEN }) {
+  const max = Number.isFinite(listen?.messages) ? listen.messages : DEFAULT_LISTEN.messages;
+  const minutes = Number.isFinite(listen?.minutes) ? listen.minutes : DEFAULT_LISTEN.minutes;
+  if (max <= 0 || minutes <= 0) return false;
+  let others = 0;
+  for (const m of recent) {
+    if (!isChat(m)) continue;
+    if (isOwn(m, member)) {
+      if (!isQuestion(m.content)) continue; // a later remark of mine does not close an open question
+      const age = timeOf(message) - timeOf(m);
+      if (Number.isFinite(age) && age > minutes * 60000) return false;
+      return m.id ?? true;
+    }
+    if (++others >= max) return false; // `message` would be the (max+1)th since the question
+  }
+  return false;
+}
+
+/**
  * Decide whether `message` wakes `member`.
  *  policy   : 'all' | 'humans+mentions' | 'mentions' (null = default)
  *  member   : {id, name}
  *  message  : {author_id, author, author_role, content, type, reply_to_member_id}
  *  recent   : earlier messages, newest first (only used for the anti-loop guard)
  *  memberNames : names of the room members (reply-naming-others rule)
- * Returns {wake, reason, streak?}. reason: own | system | not-chat | mention | human | all | policy | loop-suspended
+ *  listen   : {messages, minutes, chain}: listening after the member's own question (see listeningTo); messages 0 = off.
+ *             `recent` should then reach back to the member's last question (entries carry id, author_id and t).
+ *             The 'mentions' policy is the strict opt-out: it never listens.
+ * Returns {wake, reason, streak?, question_id?}.
+ * reason: own | system | not-chat | mention | human | all | listening | policy | loop-suspended
  */
-export function decideWake({ policy, member, message, recent = [], memberNames = [], loopLimit = DEFAULT_LOOP_LIMIT }) {
+export function decideWake({ policy, member, message, recent = [], memberNames = [], loopLimit = DEFAULT_LOOP_LIMIT, listen = DEFAULT_LISTEN }) {
   const p = effectivePolicy(policy);
   if (message.author_id != null && message.author_id === member.id) return { wake: false, reason: 'own' };
   if (message.author && String(message.author).trim().toLowerCase() === String(member.name).trim().toLowerCase()) return { wake: false, reason: 'own' };
@@ -73,13 +126,24 @@ export function decideWake({ policy, member, message, recent = [], memberNames =
   const human = isHumanRole(message.author_role);
   if (p === 'mentions') return { wake: false, reason: 'policy' };
   if (human) return { wake: true, reason: 'human' };
-  if (p === 'humans+mentions') return { wake: false, reason: 'policy' };
+  if (p === 'humans+mentions') return listened({ wake: false, reason: 'policy' });
 
   // p === 'all', author is an agent, not addressed: anti-loop guard
   const limit = Number.isFinite(loopLimit) && loopLimit > 0 ? loopLimit : DEFAULT_LOOP_LIMIT;
   const streak = agentStreak(message, member, recent, limit);
-  if (streak > limit) return { wake: false, reason: 'loop-suspended', streak };
+  if (streak > limit) return listened({ wake: false, reason: 'loop-suspended', streak });
   return { wake: true, reason: 'all', streak };
+
+  // An agent message that does not wake the member by policy still does while they wait for an answer to
+  // their own question, unless the agent-only exchange has gone on too long without a human or a mention.
+  function listened(refusal) {
+    const q = listeningTo({ message, member, recent, listen });
+    if (!q) return refusal;
+    const chain = Number.isFinite(listen?.chain) && listen.chain > 0 ? listen.chain : DEFAULT_LISTEN.chain;
+    const streak = agentStreak(message, member, recent, chain);
+    if (streak > chain) return { ...refusal, reason: 'loop-suspended', streak };
+    return { wake: true, reason: 'listening', ...(q === true ? {} : { question_id: q }) };
+  }
 }
 
 /**

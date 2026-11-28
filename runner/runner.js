@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { decide, formatMessage, RateLimiter, readSecretFile } from './lib.js';
+import { decide, formatMessage, RateLimiter, ListenWindow, readSecretFile } from './lib.js';
 import { AgentSession } from './session.js';
 import { HubSubscription } from './hub-client.js';
 
@@ -14,6 +14,7 @@ export class AgentBridge {
     Object.assign(this, { agent, peers, session, log });
     this.limiter = new RateLimiter(agent.maxMessagesPerMinute, 60_000, now);
     this.ownIds = new Set();
+    this.listen = new ListenWindow({ now });
     this.roomLabel = agent.roomLabel || 'salon';
     this.dropped = 0;
     this.stats = { pushed: 0, skipped: 0, rateLimited: 0 };
@@ -23,8 +24,9 @@ export class AgentBridge {
     if (msg.author && msg.author.toLowerCase() === this.agent.name.toLowerCase()) {
       this.ownIds.add(msg.id);
       if (this.ownIds.size > 500) this.ownIds.delete(this.ownIds.values().next().value);
+      this.listen.noteOwn(msg.content);
     }
-    const d = decide(msg, this.agent, { peers: this.peers, ownIds: this.ownIds });
+    const d = decide(msg, this.agent, { peers: this.peers, ownIds: this.ownIds, listen: this.listen });
     if (!d.push) { this.stats.skipped++; return d; }
     if (!this.limiter.tryTake()) {
       this.dropped++; this.stats.rateLimited++;

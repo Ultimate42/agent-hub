@@ -138,7 +138,7 @@ function notifyFile(filePath, payload) {
     const dir = dirname(filePath);
     mkdirSync(dir, { recursive: true });
 
-    const content = `# Wake Notification\n\n**Room**: ${payload.room_name} (${payload.room_id})\n**Message ID**: ${payload.message_id}\n**From**: ${payload.author}\n**Time**: ${new Date().toISOString()}\n\n${payload.content_excerpt}\n`;
+    const content = `# Wake Notification\n\n**Room**: ${payload.room_name} (${payload.room_id})\n**Message ID**: ${payload.message_id}\n**From**: ${payload.author}\n**Time**: ${new Date().toISOString()}\n${payload.wake_reason === 'listening' ? `**Why**: follows your question${payload.question_id != null ? ` #${payload.question_id}` : ''} (not addressed to you)\n` : ''}\n${payload.content_excerpt}\n`;
     writeFileSync(filePath, content, 'utf8');
 
     return { success: true };
@@ -255,7 +255,8 @@ export async function processWakeTargets(roomId, messageId, messageAuthorId, mes
 
       // Does the message wake this member under their wake policy (+ anti-loop guard)?
       const stored = database.getMessage(messageId);
-      if (!stored || !decideForStoredMessage(member, stored, { members }).wake) {
+      const decision = stored ? decideForStoredMessage(member, stored, { members }) : null;
+      if (!decision || !decision.wake) {
         continue;
       }
 
@@ -270,6 +271,9 @@ export async function processWakeTargets(roomId, messageId, messageAuthorId, mes
         message_id: messageId,
         author: messageAuthorName,
         reply_to: messageReplyTo ?? null,
+        // why this member is woken: mention | human | all | listening (follows a question of theirs, question_id)
+        wake_reason: decision.reason,
+        ...(decision.question_id != null ? { question_id: decision.question_id } : {}),
         content_excerpt: messageContent.substring(0, 500)
       };
 

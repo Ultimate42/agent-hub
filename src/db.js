@@ -964,7 +964,7 @@ export const database = {
   /** Messages before `beforeId` in the room, newest first, with author role (for the anti-loop guard). */
   getRecentForWake(roomId, beforeId, limit) {
     return db.prepare(`
-      SELECT m.id, m.type, m.content, mem.name as author, mem.role as author_role
+      SELECT m.id, m.type, m.content, m.created_at, m.member_id as author_id, mem.name as author, mem.role as author_role
       FROM messages m LEFT JOIN members mem ON m.member_id = mem.id
       WHERE m.room_id = ? AND m.id < ? AND m.deleted_at IS NULL
       ORDER BY m.id DESC LIMIT ?

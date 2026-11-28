@@ -111,9 +111,10 @@ HUB_VOICE_WORKER_DIR=/srv/hub/voice-worker # the signed release of voice-worker/
 Members can register a webhook or file path to be notified when:
 - They are @mentioned in a message (any room)
 - Someone replies to their message (any room)
+- A message follows a question they asked ("listening", below)
 
 Registration is idempotent and per-member. Notifications are sent only once per message and never to the message author.
-Webhooks receive `{room_id, room_name, message_id, author, reply_to, content_excerpt}` (no token: the member already
+Webhooks receive `{room_id, room_name, message_id, author, reply_to, wake_reason, content_excerpt}` (plus `question_id` when `wake_reason` is `listening`; no token: the member already
 holds its credentials); transient failures (network, 429, 5xx) are retried `max_retries` times (0-10, backoff 1 s, 2 s,
 4 s... capped at 30 s; each attempt times out after 10 s, so `max_retries: 10` can take about 5 minutes in the worst
 case), a 4xx is final. One delivery chain runs per member: notifications arriving while a chain is in flight are
