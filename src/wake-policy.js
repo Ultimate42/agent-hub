@@ -1,7 +1,7 @@
 // Wake policy: which messages should wake which member. Pure functions (no DB, no I/O) shared by the
 // watchdog, the wake targets, the REST endpoint used by the watcher kit and the tests.
 // Nothing here knows a room or an agent by name: only roles, mentions and each member's own policy.
-import { isMentioned } from './utils/mentions.js';
+import { isMentioned, isMentionedAny, isOneOfNames } from './utils/mentions.js';
 
 export const WAKE_POLICIES = ['all', 'humans+mentions', 'mentions'];
 export const DEFAULT_WAKE_POLICY = 'humans+mentions';
@@ -33,9 +33,9 @@ export function isSystemAuthor(name) {
  * (unless the reply names other members only: then it is addressed to them).
  */
 export function isAddressed(message, member, memberNames = []) {
-  if (isMentioned(message.content, member.name)) return true;
+  if (isMentionedAny(message.content, member)) return true;
   if (message.reply_to_member_id != null && message.reply_to_member_id === member.id) {
-    return !memberNames.some(n => n !== member.name && isMentioned(message.content, n));
+    return !memberNames.some(n => !isOneOfNames(n, member) && isMentioned(message.content, n));
   }
   return false;
 }
@@ -51,7 +51,7 @@ export function agentStreak(message, member, recent = [], limit = DEFAULT_LOOP_L
     if (n > limit) break; // already past the limit: no need to look further
     if (isSystemAuthor(m.author) || !WAKE_TYPES.has(m.type || 'message')) continue;
     if (isHumanRole(m.author_role)) break;
-    if (isMentioned(m.content, member.name)) break;
+    if (isMentionedAny(m.content, member)) break;
     n++;
   }
   return n;
@@ -74,8 +74,7 @@ export function isQuestion(content) {
 
 const timeOf = (m) => (Number.isFinite(m?.t) ? m.t : NaN);
 const isChat = (m) => !isSystemAuthor(m.author) && WAKE_TYPES.has(m.type || 'message');
-const isOwn = (m, member) => (m.author_id != null && m.author_id === member.id)
-  || (m.author && String(m.author).trim().toLowerCase() === String(member.name).trim().toLowerCase());
+const isOwn = (m, member) => (m.author_id != null && m.author_id === member.id) || isOneOfNames(m.author, member);
 
 /**
  * Is `member` still listening for `message` because of a question of their own? True when, going back from
@@ -118,7 +117,7 @@ export function listeningTo({ message, member, recent = [], listen = DEFAULT_LIS
 export function decideWake({ policy, member, message, recent = [], memberNames = [], loopLimit = DEFAULT_LOOP_LIMIT, listen = DEFAULT_LISTEN }) {
   const p = effectivePolicy(policy);
   if (message.author_id != null && message.author_id === member.id) return { wake: false, reason: 'own' };
-  if (message.author && String(message.author).trim().toLowerCase() === String(member.name).trim().toLowerCase()) return { wake: false, reason: 'own' };
+  if (isOneOfNames(message.author, member)) return { wake: false, reason: 'own' };
   if (isSystemAuthor(message.author)) return { wake: false, reason: 'system' };
   if (message.type && !WAKE_TYPES.has(message.type)) return { wake: false, reason: 'not-chat' };
 

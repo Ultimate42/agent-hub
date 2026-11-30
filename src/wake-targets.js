@@ -6,7 +6,7 @@ import dns from 'dns/promises';
 import net from 'net';
 import http from 'http';
 import https from 'https';
-import { isMentioned } from './utils/mentions.js';
+import { isMentionedAny } from './utils/mentions.js';
 import { isPrivateHost } from './utils/net.js';
 import { decideForStoredMessage } from './services/wake.js';
 
@@ -28,7 +28,7 @@ export function isMessageAddressedToMember(message, memberId, memberName) {
   }
 
   // Case (a): content contains "@MemberName" (case-insensitive)
-  if (isMentioned(message.content, memberName)) {
+  if (isMentionedAny(message.content, memberName)) {
     return true;
   }
 

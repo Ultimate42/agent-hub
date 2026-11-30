@@ -1,5 +1,5 @@
 import { parseDbTime } from './time.js';
-import { isMentioned } from './mentions.js';
+import { isMentioned, isMentionedAny, namesOf } from './mentions.js';
 
 /**
  * Members list utilities: dedup and presence calculation
@@ -85,13 +85,13 @@ export function countPendingUnreplied(messages, members, reacted = new Set()) {
 
   const counts = new Map();
   for (const member of members) {
-    const since = lastIdByName.get(member.name) || 0;
+    const since = Math.max(0, ...namesOf(member).map(n => lastIdByName.get(n) || 0));
     let count = 0;
     for (let i = messages.length - 1; i >= 0 && messages[i].id > since; i--) {
       const msg = messages[i];
       if (msg.author === 'HubWatchdog' || msg.author === 'system' || msg.author === 'Transcription') continue;
       if (msg.deleted_at || reacted.has(`${msg.id}:${member.id}`)) continue;
-      const mentioned = isMentioned(msg.content, member.name);
+      const mentioned = isMentionedAny(msg.content, member);
       const repliedTo = msg.reply_to && authorOf.get(msg.reply_to) === member.id &&
         !members.some(o => o.id !== member.id && isMentioned(msg.content, o.name));
       if (mentioned || repliedTo) {

@@ -54,6 +54,7 @@ HUB_TIMEZONE=Europe/Paris               # timezone of times in hub messages (def
 HUB_LOCALE=fr-FR                        # locale of those times (the watchdog alerts are written in French)
 HUB_REACTION_BATCH_MS=2000              # a waiting long-poll is woken this long after a human's reaction on its member's message, so that reactions in quick succession come together (0 = at once)
 HUB_WATCHDOG_IGNORE=Alice               # members never alerted about (comma-separated, case-insensitive)
+HUB_MEMBER_ALIASES=Bob=Robert          # a member answering to two names during a rename (pairs, comma-separated, both ways, case-insensitive)
 HUB_TRANSCRIBE_WORKER_MEMBERS="Claude-Helper@12:dev-box"  # Member@roomId:worker - that member (in that room) may use its own member token as that worker
 HUB_TRANSCRIBE_TOKEN=change-me        # enables voice transcription by an external worker (see below)
 HUB_MACHINES_FILE=/srv/hub/machines.json   # machines lending their processor to a service (voice-worker/README.md); read again when it changes

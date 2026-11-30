@@ -157,3 +157,56 @@ describe('wake policy API (temporary DB)', () => {
     assert.ok((await call('set_wake_policy', { member_token: tok.Carl, policy: 'x' })).isError);
   });
 });
+
+describe('member aliases (HUB_MEMBER_ALIASES, rename transition)', () => {
+  const mgr = { id: 7, name: 'ChiefBot' };
+  const mgrNew = { id: 7, name: 'Manager' };
+  const w = (member, m, extra = {}) => decideWake({ policy: 'mentions', member, message: m, ...extra });
+  const withAliases = (value, fn) => {
+    const old = process.env.HUB_MEMBER_ALIASES;
+    if (value == null) delete process.env.HUB_MEMBER_ALIASES; else process.env.HUB_MEMBER_ALIASES = value;
+    try { fn(); } finally { if (old == null) delete process.env.HUB_MEMBER_ALIASES; else process.env.HUB_MEMBER_ALIASES = old; }
+  };
+
+  test('without the variable: one name per member, behaviour unchanged', () => withAliases(null, () => {
+    assert.strictEqual(w(mgr, msg({ content: '@ChiefBot' })).wake, true);
+    assert.strictEqual(w(mgr, msg({ content: '@Manager' })).wake, false);
+    assert.strictEqual(w(mgrNew, msg({ content: '@ChiefBot' })).wake, false);
+    assert.strictEqual(w(mgr, msg({ author_id: null, author: 'Manager' })).reason, 'policy');
+  }));
+
+  test('both names wake, in both directions, any case, still exact', () => withAliases('Manager=ChiefBot', () => {
+    for (const member of [mgr, mgrNew]) {
+      for (const c of ['@Manager', '@manager', '@ChiefBot', '@chiefbot,', 'salut @MANAGER !']) {
+        assert.deepStrictEqual(w(member, msg({ content: c })), { wake: true, reason: 'mention' }, `${member.name} ${c}`);
+      }
+      for (const c of ['@Managers', '@ChiefBotX', 'Manager sans arobase']) assert.strictEqual(w(member, msg({ content: c })).wake, false, c);
+    }
+  }));
+
+  test('no wake on its own message under either name', () => withAliases('Manager=ChiefBot', () => {
+    for (const member of [mgr, mgrNew]) {
+      for (const author of ['Manager', 'manager', 'ChiefBot']) {
+        assert.strictEqual(w(member, msg({ author_id: null, author, content: '@Manager @ChiefBot' })).reason, 'own', `${member.name}/${author}`);
+        assert.strictEqual(decideWake({ policy: 'all', member, message: msg({ author_id: null, author }) }).reason, 'own');
+      }
+    }
+  }));
+
+  test('reply naming only others does not wake, but naming its own other name does', () => withAliases('Manager=ChiefBot', () => {
+    const names = ['Manager', 'ChiefBot', 'Carl'];
+    assert.strictEqual(w(mgr, msg({ reply_to_member_id: 7, content: 'ok @Carl' }), { memberNames: names }).wake, false);
+    assert.strictEqual(w(mgr, msg({ reply_to_member_id: 7, content: 'ok @Manager' }), { memberNames: names }).wake, true);
+  }));
+
+  test('an alias is not shared with other members and several pairs are accepted', () => withAliases(' Manager = ChiefBot , Bob=Robert ', () => {
+    assert.strictEqual(w(me, msg({ content: '@Manager' })).wake, false);
+    assert.strictEqual(w({ id: 9, name: 'Robert' }, msg({ author: 'Zed', content: '@bob' })).wake, true);
+    assert.strictEqual(w(mgr, msg({ content: '@Bob' })).wake, false);
+  }));
+
+  test('anti-loop streak restarts at a mention under the other name', () => withAliases('Manager=ChiefBot', () => {
+    const recent = [...agentChat(2), { author: 'Flo', author_role: 'agent', content: '@ChiefBot go' }, ...agentChat(5)];
+    assert.strictEqual(agentStreak(msg(), mgrNew, recent, 99), 3);
+  }));
+});

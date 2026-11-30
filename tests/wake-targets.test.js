@@ -446,3 +446,25 @@ describe('Wake targets: direct-local check (trust proxy hardening)', () => {
     assert.strictEqual(isDirectLocalRequest(mk('::ffff:127.0.0.1')), true);
   });
 });
+
+describe('Wake targets: member aliases (HUB_MEMBER_ALIASES)', () => {
+  test('isMessageAddressedToMember tests every name of the member; unset = one name', async () => {
+    process.env.DB_PATH = path.join(tmpDir('hub-alias-'), 'hub.db'); // importing the module opens the DB
+    const { isMessageAddressedToMember } = await import('../src/wake-targets.js');
+    const addr = (content, name) => isMessageAddressedToMember({ content }, 7, name);
+    const old = process.env.HUB_MEMBER_ALIASES;
+    try {
+      delete process.env.HUB_MEMBER_ALIASES;
+      assert.strictEqual(addr('@ChiefBot', 'ChiefBot'), true);
+      assert.strictEqual(addr('@Manager', 'ChiefBot'), false);
+      process.env.HUB_MEMBER_ALIASES = 'Manager=ChiefBot';
+      for (const name of ['ChiefBot', 'Manager']) {
+        for (const c of ['@Manager', '@manager', '@ChiefBot']) assert.strictEqual(addr(c, name), true, `${name} ${c}`);
+        assert.strictEqual(addr('@Managers', name), false);
+        assert.strictEqual(addr('@Carl', name), false);
+      }
+    } finally {
+      if (old == null) delete process.env.HUB_MEMBER_ALIASES; else process.env.HUB_MEMBER_ALIASES = old;
+    }
+  });
+});
