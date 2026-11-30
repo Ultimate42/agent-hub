@@ -108,6 +108,13 @@ describe('answer buttons (hub)', () => {
     assert.deepEqual(blockOf(a.data.content).buttons.map((b) => b.kind), ['yes', 'no', 'write']);
     assert.equal((await post({ content: 'Q ?\n[boutons: a | a]' })).data.content, 'Q ?\n[boutons: a | a]');
   });
+  test('an edit ending with [boutons] gets the buttons too, like a post', async () => {
+    const m = await post({ content: 'Premier jet' });
+    const e = await api(`/api/rooms/${room}/messages/${m.data.id}`, { method: 'PATCH', token: alice, body: { content: 'On valide ?\n[boutons: Valider | Reporter]' } });
+    assert.equal(e.status, 200);
+    assert.match(e.data.content, /^On valide \?\n\n```central\n/);
+    assert.deepEqual(blockOf(e.data.content).buttons.map((b) => b.label), ['Valider', 'Reporter']);
+  });
   test('a person\'s text stays as typed: the last line is only turned into buttons for an agent', async () => {
     const r = await api(`/api/rooms/${room}/messages`, { method: 'POST', token: human, body: { content: 'Je note [boutons]\n[boutons]' } });
     assert.equal(r.status, 201);

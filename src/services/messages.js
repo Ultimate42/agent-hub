@@ -422,6 +422,15 @@ export function editMessage(member, messageId, content) {
   if (msg.member_id !== member.id) return { ok: false, status: 403, error: 'You can only edit your own messages' };
   if (msg.deleted) return { ok: false, status: 400, error: 'Message was deleted' };
   if (typeof content !== 'string' || (!content && !msg.attachments)) return { ok: false, status: 400, error: 'Content is required' };
+  // Same answer buttons as a post: an agent's text ending with the line `[boutons]` / `[boutons: a | b]` gets the block
+  if (!isHumanRole(member.role)) {
+    const marked = markerOf(content);
+    if (marked) {
+      const b = withButtons(marked.content, marked.buttons);
+      if (b.error) return { ok: false, status: 400, error: b.error };
+      content = b.content;
+    }
+  }
   if (content.length > config.maxMessageSize) return { ok: false, status: 413, error: 'Message too large' };
 
   database.editMessage(msg.id, content);
