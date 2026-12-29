@@ -20,7 +20,9 @@ describe('vendor/central-chat is the generated copy', () => {
     const sums = JSON.parse(fs.readFileSync(new URL('CHECKSUMS.json', VENDOR), 'utf8'));
     assert.ok(Object.keys(sums).length >= 8);
     for (const [file, sum] of Object.entries(sums)) {
-      assert.equal(crypto.createHash('sha256').update(fs.readFileSync(new URL(file, VENDOR))).digest('hex'), sum, file);
+      // A Windows clone older than the .gitattributes rule keeps its CRLF copies after an update: only the line ends differ
+      const text = fs.readFileSync(new URL(file, VENDOR), 'utf8').replaceAll('\r\n', '\n');
+      assert.equal(crypto.createHash('sha256').update(text).digest('hex'), sum, file);
     }
   });
   test('no file is there without being listed', () => {

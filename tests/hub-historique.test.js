@@ -77,7 +77,7 @@ test('missing folder: empty answer; empty q refused', async () => {
   await assert.rejects(search({ q: ' ' }, o));
 });
 test('default folder follows the Claude Code project naming', () => {
-  assert.equal(defaultDir('/srv/my app/x', { CLAUDE_CONFIG_DIR: '/c' }), '/c/projects/-srv-my-app-x');
+  assert.equal(defaultDir('/srv/my app/x', { CLAUDE_CONFIG_DIR: '/c' }), path.join('/c', 'projects', '-srv-my-app-x'));
 });
 test('tool arguments and results are not searched by default, only with outils; system reminders never', async () => {
   assert.equal((await search({ q: 'plan output' }, o)).found, 0);

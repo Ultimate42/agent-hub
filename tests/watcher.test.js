@@ -174,7 +174,8 @@ describe('watcher contre un vrai hub (DB temporaire)', () => {
     await post('Humain', 'apres redemarrage');
     await until(() => fs.existsSync(inbox) && fs.readdirSync(inbox).length >= 1, 20000);
     const code = await new Promise((r) => { p.once('exit', r); p.kill('SIGTERM'); });
-    assert.equal(code, 0);
+    // Windows has no SIGTERM: kill() ends the process at once, there is no clean stop to check there
+    if (process.platform !== 'win32') assert.equal(code, 0);
     assert.ok(!out.includes(tokens.Agent) && !out.includes(roomToken));
   });
 
