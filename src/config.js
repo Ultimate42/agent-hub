@@ -227,5 +227,12 @@ export const config = {
   // Members never alerted about (comma-separated names, case-insensitive), e.g. humans
   watchdogIgnore: (process.env.HUB_WATCHDOG_IGNORE || '')
     .split(',').map(n => n.trim().toLowerCase()).filter(Boolean),
-  notifyWebhookFile: process.env.HUB_NOTIFY_WEBHOOK_FILE || null
+  notifyWebhookFile: process.env.HUB_NOTIFY_WEBHOOK_FILE || null,
+
+  // Optional button to the other sites of the deployment (src/services/site-switcher.js); sitesConnect: the origins its script may
+  // call (added to the pages' Content-Security-Policy, so a word that could end that directive is left out)
+  sitesScript: process.env.HUB_SITES_SCRIPT || null,
+  sitesKey: process.env.HUB_SITES_KEY || 'agenthub',
+  sitesConnect: process.env.HUB_SITES_SCRIPT
+    ? (process.env.HUB_SITES_CONNECT || '').split(/[\s,]+/).filter((o) => /^[\w.*:/[\]%~+-]+$/.test(o)).join(' ') : ''
 };

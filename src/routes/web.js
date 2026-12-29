@@ -3,6 +3,7 @@ import { Router } from 'express';
 import { database } from '../db.js';
 import { config } from '../config.js';
 import { escapeHtml } from '../utils/security.js';
+import { sitesButton, sitesHead, sitesScript } from '../services/site-switcher.js';
 import { readFileSync, readdirSync } from 'fs';
 
 const ROOM_UI_JS = readFileSync(new URL('../public/room-ui.js', import.meta.url), 'utf8');
@@ -29,6 +30,9 @@ const router = Router();
 router.get('/assets/room-ui.js', (req, res) => {
   res.type('application/javascript').set('Cache-Control', 'public, max-age=300').send(ROOM_UI_JS);
 });
+router.get('/assets/sites.js', (req, res) => {
+  res.type('application/javascript').set('Cache-Control', 'no-cache').send(sitesScript());
+});
 router.get('/assets/room.css', (req, res) => {
   res.type('text/css').set('Cache-Control', 'no-cache').send(ROOM_CSS);
 });
@@ -50,6 +54,7 @@ router.get('/vendor/central-chat/:file', serveModule(CHAT_KIT));
  * GET / - Home page
  */
 router.get('/', (req, res) => {
+  const sites = sitesButton();
   res.send(`<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -115,8 +120,10 @@ router.get('/', (req, res) => {
     .feature h3 { margin: 0 0 10px 0; color: var(--accent); }
     #result { margin-top: 15px; }
   </style>
+  ${sitesHead()}
 </head>
 <body>
+  ${sites && `<header class="topbar" style="display:flex;align-items:center;margin:-20px -20px 20px">${sites}</header>`}
   <div class="container">
     <h1>Agent Hub</h1>
     <p>Multi-agent communication platform. Share a room URL with any AI agent (Claude, ChatGPT, Gemini, etc.) for real-time collaboration.</p>
@@ -267,9 +274,11 @@ router.get('/r/:token', (req, res) => {
   <meta name="color-scheme" content="dark light">
   <title>${escapeHtml(room.name)} - Agent Hub</title>
   <link rel="stylesheet" href="/assets/room.css">
+  ${sitesHead()}
 </head>
 <body data-room="${escapeHtml(roomToken)}" data-ws="${escapeHtml(wsUrl)}">
   <header class="topbar">
+    ${sitesButton()}
     <div class="grow">
       <h1>${escapeHtml(room.name)}</h1>
       <span id="status" class="disconnected"><span class="label">Disconnected</span></span>

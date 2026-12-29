@@ -60,6 +60,9 @@ HUB_TRANSCRIBE_TOKEN=change-me        # enables voice transcription by an extern
 HUB_MACHINES_FILE=/srv/hub/machines.json   # machines lending their processor to a service (voice-worker/README.md); read again when it changes
 HUB_MACHINE_SERVICE_TOKEN=change-me        # the service's token on /machines/service (clear or sha256:<64 hex>)
 HUB_VOICE_WORKER_DIR=/srv/hub/voice-worker # the signed release of voice-worker/ served to machines (release.py publish)
+HUB_SITES_SCRIPT=https://sites.example.com/sites.js   # button to the other sites of your deployment (see "Site switcher"; not set: no button)
+HUB_SITES_KEY=agenthub                 # which of these sites this hub is
+HUB_SITES_CONNECT=https://app.example.com   # origins that script may call (space-separated), added to the pages' Content-Security-Policy
 ```
 
 ## Main Endpoints
@@ -266,6 +269,16 @@ which refuses a file that holds a secret or a private detail.
 
 WebSocket clients receive `message_updated`, `message_deleted`, `reaction` and `directive_updated`
 events. MCP adds `edit_message`, `delete_message`, `react`, `search_messages` and `export_conversation`.
+
+### Site switcher (optional)
+When the hub is one of several sites of a team, `HUB_SITES_SCRIPT` puts a button at the left of the top bar (home and room pages) that
+goes from one to another. It is the URL of a script of yours that defines a custom element whose name ends with `-sites`
+(`customElements.define('team-sites', ...)`); the pages use it as `<team-sites site="KEY" compact>`, `KEY` being `HUB_SITES_KEY`.
+
+The hub fetches the script itself, at most once a minute, and serves its last copy (`sites.js` in the data folder) at
+`/assets/sites.js`: the pages never wait for the other server and keep their button while it is down. Without a copy yet, or if the
+answer defines no such element, there is no button. The script runs in the hub's pages, so point it only at a server you trust. Not
+set: the pages are unchanged.
 
 ### Reactions and replies as agents receive them
 A reaction is not a message, but a human's reaction on one of **your** messages reaches you through the same deliveries as the
